@@ -4,8 +4,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::error::CoreError;
 use crate::model::{
-    Cycle, DEFAULT_PROJECT_ICON, Lane, Module, PROJECT_COLORS, Pin, PinKind, Project, TaskChange, TaskItem, TaskLabel,
-    TaskStatus, suggested_key,
+    Cycle, DEFAULT_PROJECT_ICON, Design, Lane, Module, Note, PROJECT_COLORS, Pin, PinKind, Project, TaskChange,
+    TaskItem, TaskLabel, TaskStatus, note_title, suggested_key,
 };
 
 type Migration = fn(&Connection) -> Result<(), CoreError>;
@@ -19,6 +19,8 @@ const MIGRATIONS: &[Migration] = &[
     add_pins,
     add_task_history,
     add_task_archive,
+    add_notes,
+    add_designs,
 ];
 
 pub(crate) const DEFAULT_LANES: [(&str, TaskStatus); 4] = [
@@ -258,6 +260,131 @@ fn add_project_themes(conn: &Connection) -> Result<(), CoreError> {
 /// Archived tasks leave the board but stay in the store, ready to restore.
 fn add_task_archive(conn: &Connection) -> Result<(), CoreError> {
     conn.execute_batch("ALTER TABLE task ADD COLUMN archived_at INTEGER;")?;
+    Ok(())
+}
+
+/// Project notes: Markdown pages listed under Notes in the sidebar.
+fn add_notes(conn: &Connection) -> Result<(), CoreError> {
+    conn.execute_batch(
+        r"
+        CREATE TABLE note (
+            id          TEXT PRIMARY KEY,
+            project_id  TEXT NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+            body        TEXT NOT NULL DEFAULT '',
+            sort_order  INTEGER NOT NULL,
+            created_at  INTEGER NOT NULL,
+            updated_at  INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX note_by_project ON note (project_id, sort_order);
+        ",
+    )?;
+    Ok(())
+}
+
+const NOTE_COLUMNS: &str = "id, project_id, body, sort_order, created_at, updated_at";
+
+fn note_from_row(row: &Row) -> rusqlite::Result<Note> {
+    let body: String = row.get(2)?;
+    Ok(Note {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        title: note_title(&body),
+        body,
+        sort_order: row.get(3)?,
+        created_at: row.get(4)?,
+        updated_at: row.get(5)?,
+    })
+}
+
+/// A project's notes in sidebar order; `None` gives every project's.
+pub(crate) fn notes(conn: &Connection, project_id: Option<&str>) -> Result<Vec<Note>, CoreError> {
+    let sql = format!(
+        "SELECT {NOTE_COLUMNS} FROM note WHERE ?1 IS NULL OR project_id = ?1 ORDER BY project_id, sort_order, created_at"
+    );
+    let notes = conn.prepare_cached(&sql)?.query_map([project_id], note_from_row)?.collect::<Result<_, _>>()?;
+    Ok(notes)
+}
+
+pub(crate) fn note(conn: &Connection, id: &str) -> Result<Note, CoreError> {
+    let sql = format!("SELECT {NOTE_COLUMNS} FROM note WHERE id = ?1");
+    conn.query_row(&sql, [id], note_from_row).optional()?.ok_or_else(|| CoreError::not_found(id))
+}
+
+pub(crate) fn upsert_note(conn: &Connection, note: &Note) -> Result<(), CoreError> {
+    conn.prepare_cached(
+        "INSERT INTO note (id, project_id, body, sort_order, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (id) DO UPDATE SET
+             project_id = excluded.project_id, body = excluded.body, sort_order = excluded.sort_order,
+             created_at = excluded.created_at, updated_at = excluded.updated_at",
+    )?
+    .execute(params![note.id, note.project_id, note.body, note.sort_order, note.created_at, note.updated_at])?;
+    Ok(())
+}
+
+/// Project designs: whiteboards listed under Designs in the sidebar.
+fn add_designs(conn: &Connection) -> Result<(), CoreError> {
+    conn.execute_batch(
+        r"
+        CREATE TABLE design (
+            id          TEXT PRIMARY KEY,
+            project_id  TEXT NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+            name        TEXT NOT NULL,
+            scene       TEXT NOT NULL DEFAULT '',
+            sort_order  INTEGER NOT NULL,
+            created_at  INTEGER NOT NULL,
+            updated_at  INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX design_by_project ON design (project_id, sort_order);
+        ",
+    )?;
+    Ok(())
+}
+
+const DESIGN_COLUMNS: &str = "id, project_id, name, scene, sort_order, created_at, updated_at";
+
+fn design_from_row(row: &Row) -> rusqlite::Result<Design> {
+    Ok(Design {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        name: row.get(2)?,
+        scene: row.get(3)?,
+        sort_order: row.get(4)?,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+    })
+}
+
+/// A project's designs in sidebar order; `None` gives every project's.
+pub(crate) fn designs(conn: &Connection, project_id: Option<&str>) -> Result<Vec<Design>, CoreError> {
+    let sql = format!(
+        "SELECT {DESIGN_COLUMNS} FROM design WHERE ?1 IS NULL OR project_id = ?1 ORDER BY project_id, sort_order, created_at"
+    );
+    let designs = conn.prepare_cached(&sql)?.query_map([project_id], design_from_row)?.collect::<Result<_, _>>()?;
+    Ok(designs)
+}
+
+pub(crate) fn design(conn: &Connection, id: &str) -> Result<Design, CoreError> {
+    let sql = format!("SELECT {DESIGN_COLUMNS} FROM design WHERE id = ?1");
+    conn.query_row(&sql, [id], design_from_row).optional()?.ok_or_else(|| CoreError::not_found(id))
+}
+
+pub(crate) fn upsert_design(conn: &Connection, design: &Design) -> Result<(), CoreError> {
+    conn.prepare_cached(
+        "INSERT INTO design (id, project_id, name, scene, sort_order, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT (id) DO UPDATE SET
+             project_id = excluded.project_id, name = excluded.name, scene = excluded.scene,
+             sort_order = excluded.sort_order, created_at = excluded.created_at, updated_at = excluded.updated_at",
+    )?
+    .execute(params![
+        design.id,
+        design.project_id,
+        design.name,
+        design.scene,
+        design.sort_order,
+        design.created_at,
+        design.updated_at
+    ])?;
     Ok(())
 }
 

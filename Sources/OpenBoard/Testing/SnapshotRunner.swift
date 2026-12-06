@@ -39,6 +39,10 @@ enum SnapshotRunner {
                 SnapshotPage(name: "list", destination: destination, layout: .list),
                 SnapshotPage(name: "labels", destination: destination, tab: .labels),
                 SnapshotPage(name: "modules", destination: destination, tab: .modules),
+                SnapshotPage(name: "notes", destination: destination, tab: .notes),
+                SnapshotPage(name: "note", destination: destination, tab: .notes, opensNote: true),
+                SnapshotPage(name: "designs", destination: destination, tab: .designs),
+                SnapshotPage(name: "design", destination: destination, tab: .designs, opensDesign: true),
                 SnapshotPage(name: "search", destination: destination, searches: true),
             ]
         }
@@ -52,6 +56,8 @@ enum SnapshotRunner {
                 model.priorityFilter = page.priorities
                 model.isSearching = page.searches
                 model.selectedTaskID = page.selectsTask ? firstInProgressTask(in: model)?.id : nil
+                model.selectedNoteID = page.opensNote ? model.selectedProject.flatMap { model.notes(forProject: $0.id).first?.id } : nil
+                model.selectedDesignID = page.opensDesign ? model.selectedProject.flatMap { model.designs(forProject: $0.id).first?.id } : nil
                 model.dragging = page.dragsTask ? sampleDrag(in: model) : nil
                 try? await Task.sleep(for: .milliseconds(800))
                 capture(window, to: output.appending(path: "\(page.name)-\(mode).png"))
@@ -73,6 +79,8 @@ enum SnapshotRunner {
         await checkProjectList(model: model, window: window, output: output)
         await checkReturnCreates(model: model, window: window)
         await captureLivePreview(model: model, window: window, output: output)
+        await checkNoteReferences(model: model, window: window, output: output)
+        await DesignChecks.run(model: model, window: window, output: output, capture: capture, log: log)
         await checkOpenInSheet(model: model, window: window, output: output)
 
         if let project = model.projects.first {
@@ -177,6 +185,49 @@ enum SnapshotRunner {
 
     /// The task panel's notes with the caret on one line: that line shows its Markdown, the others
     /// show formatted. Logs a `MARKDOWN` line and saves `notes-editing-light/dark.png`.
+    /// In a new note: ⌃⌘N, a title, `#` and `/` lists, Return to link, ⌥⌘2 for a heading, and Backspace
+    /// removing a whole link. Logs `NOTES` lines and saves `note-linking-light/dark.png` with the list open.
+    private static func checkNoteReferences(model: AppModel, window: NSWindow, output: URL) async {
+        guard let project = model.projects.first else { return }
+        model.destination = .project(project.id)
+        let before = model.notes(forProject: project.id).count
+        model.createNote(in: project)
+        try? await Task.sleep(for: .milliseconds(900))
+        func editors(in view: NSView) -> [MarkdownTextView] {
+            (view as? MarkdownTextView).map { [$0] } ?? view.subviews.flatMap(editors(in:))
+        }
+        guard let editor = window.contentView.flatMap(editors(in:))?.first else {
+            log("NOTES no editor")
+            return
+        }
+        log("NOTES ⌃⌘N -> \(model.notes(forProject: project.id).count - before) new, focused \(window.firstResponder === editor), caret \(editor.selectedRange().location)")
+        editor.insertText("Release checklist", replacementRange: editor.selectedRange())
+        editor.insertText("\n\nBlocked by #redirect", replacementRange: editor.selectedRange())
+        try? await Task.sleep(for: .milliseconds(900))
+        for (mode, appearance) in modes {
+            NSApp.appearance = NSAppearance(named: appearance)
+            try? await Task.sleep(for: .milliseconds(600))
+            capture(window, to: output.appending(path: "note-linking-\(mode).png"))
+        }
+        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        editor.insertText("and /lau", replacementRange: editor.selectedRange())
+        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        editor.insertText("\nSteps", replacementRange: editor.selectedRange())
+        MarkdownTextView.applyHeading(2)
+        try? await Task.sleep(for: .milliseconds(1200))
+        let body = model.selectedNote?.body ?? ""
+        log("NOTES title -> \(model.selectedNote?.title ?? "-"), sidebar \(model.notes(forProject: project.id).map(\.title))")
+        log("NOTES links -> task \(body.contains("](openboard://task/")), module \(body.contains("](openboard://module/")), heading \(body.contains("\n## Steps"))")
+        log("NOTES body -> \(body.debugDescription)")
+        // Backspace after a link takes all of it.
+        let text = editor.string as NSString
+        let moduleEnd = text.range(of: ")", options: .backwards, range: NSRange(location: 0, length: text.range(of: "\n## Steps").location)).location + 1
+        editor.setSelectedRange(NSRange(location: moduleEnd, length: 0))
+        editor.deleteBackward(nil)
+        log("NOTES backspace after a link -> module link gone \(!editor.string.contains("openboard://module/")), text before it kept \(editor.string.contains("and "))")
+        if let note = model.selectedNote { model.deleteNote(note) }
+    }
+
     private static func captureLivePreview(model: AppModel, window: NSWindow, output: URL) async {
         guard let project = model.projects.first,
               let task = model.tasks(forProject: project.id).first(where: { $0.notes.contains("Pick a photo") })
@@ -717,6 +768,8 @@ enum SnapshotRunner {
         var dragsTask = false
         var searches = false
         var priorities: Set<Priority> = []
+        var opensNote = false
+        var opensDesign = false
     }
 
     private static func captureSheets(

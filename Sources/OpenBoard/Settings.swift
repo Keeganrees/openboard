@@ -33,6 +33,11 @@ enum SettingKey {
     static let pageFrameWidth = "pageFrameWidth"
     static let pageCornerRadius = "pageCornerRadius"
     static let pageFrameInFullScreen = "pageFrameInFullScreen"
+    /// The look of new shapes on designs (JSON of `DesignStyle`).
+    static let designStyle = "designStyle"
+    static let designShowsGrid = "designShowsGrid"
+    /// Shapes saved with Add to Library (JSON).
+    static let designLibrary = "designLibrary"
 
     static func registerDefaults(in defaults: UserDefaults) {
         defaults.register(defaults: [
@@ -64,6 +69,7 @@ enum SettingKey {
             pageFrameWidth: PageFrame.defaultWidth,
             pageCornerRadius: PageFrame.defaultCornerRadius,
             pageFrameInFullScreen: FullScreenFrame.keep.rawValue,
+            designShowsGrid: false,
         ])
     }
 }

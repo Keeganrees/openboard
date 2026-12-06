@@ -8,7 +8,8 @@ enum Destination: Hashable {
 }
 
 enum ProjectTab: String, CaseIterable, Identifiable {
-    case overview, workItems, modules, labels
+    // Designs and Notes show second and third in the sidebar, but come last here so ⌘1 to ⌘4 keep their tabs.
+    case overview, workItems, modules, labels, notes, designs
 
     var id: Self { self }
 
@@ -18,6 +19,8 @@ enum ProjectTab: String, CaseIterable, Identifiable {
         case .workItems: "Board"
         case .modules: "Modules"
         case .labels: "Labels"
+        case .notes: "Notes"
+        case .designs: "Designs"
         }
     }
 }
@@ -79,11 +82,17 @@ final class AppModel {
     private var tasksByLane: [String: [TaskItem]] = [:]
     /// Sidebar pins of every active project.
     private(set) var pinsByProject: [String: [Pin]] = [:]
+    /// Notes of every active project, in sidebar order.
+    private(set) var notesByProject: [String: [Note]] = [:]
+    /// Designs of every active project, in sidebar order.
+    private(set) var designsByProject: [String: [Design]] = [:]
 
     var destination: Destination? = .home {
         didSet {
             guard destination != oldValue else { return }
             selectedTaskID = nil
+            selectedNoteID = nil
+            selectedDesignID = nil
             addingTaskInLaneID = nil
             clearFilters()
             if case .project(let id) = destination {
@@ -103,6 +112,16 @@ final class AppModel {
     var selectedTaskID: String? {
         didSet { if renamingTaskID != nil && renamingTaskID != selectedTaskID { renamingTaskID = nil } }
     }
+    /// The note open on the Notes tab; `nil` lists them all.
+    var selectedNoteID: String?
+    /// A note just created: its editor takes the keyboard on its title line once it shows.
+    @ObservationIgnored var focusingNoteID: String?
+    /// The design open on the Designs tab; `nil` lists them all.
+    var selectedDesignID: String? {
+        didSet { if renamingDesignID != nil && renamingDesignID != selectedDesignID { renamingDesignID = nil } }
+    }
+    /// The design whose name is being edited in the page's header.
+    var renamingDesignID: String?
     /// The task whose title is being edited in place on its card or row.
     var renamingTaskID: String?
     var addingTaskInLaneID: String?
@@ -173,6 +192,12 @@ final class AppModel {
     }
     var taskPendingDeletion: TaskItem? {
         didSet { if taskPendingDeletion != nil { opened(.taskDeletion) } }
+    }
+    var notePendingDeletion: Note? {
+        didSet { if notePendingDeletion != nil { opened(.noteDeletion) } }
+    }
+    var designPendingDeletion: Design? {
+        didSet { if designPendingDeletion != nil { opened(.designDeletion) } }
     }
     var moduleBeingEdited: Module? {
         didSet { if moduleBeingEdited != nil { opened(.moduleEditor) } }
@@ -350,6 +375,8 @@ final class AppModel {
     func reload() {
         projects = attempt { try store.projects(includeArchived: false) } ?? []
         reloadPins()
+        reloadNotes()
+        reloadDesigns()
         if case .project(let id) = destination, !projects.contains(where: { $0.id == id }) {
             destination = .home
         }
@@ -440,6 +467,26 @@ final class AppModel {
         self.projects = projects
     }
 
+    /// Takes the store's notes of every project, or a saved note.
+    func replaceNotesLocally(_ notes: [String: [Note]]) {
+        if notes != notesByProject { notesByProject = notes }
+    }
+
+    func replaceLocally(_ note: Note) {
+        guard let index = notesByProject[note.projectId]?.firstIndex(where: { $0.id == note.id }) else { return }
+        if notesByProject[note.projectId]?[index] != note { notesByProject[note.projectId]?[index] = note }
+    }
+
+    /// Takes the store's designs of every project, or a saved design.
+    func replaceDesignsLocally(_ designs: [String: [Design]]) {
+        if designs != designsByProject { designsByProject = designs }
+    }
+
+    func replaceLocally(_ design: Design) {
+        guard let index = designsByProject[design.projectId]?.firstIndex(where: { $0.id == design.id }) else { return }
+        if designsByProject[design.projectId]?[index] != design { designsByProject[design.projectId]?[index] = design }
+    }
+
     /// Takes a saved task back from the store.
     func replaceLocally(_ task: TaskItem, at index: Int) {
         tasks[index] = task
@@ -451,6 +498,7 @@ final class AppModel {
     enum Presentation {
         case search, newTask, themeEditor, iconEditor, manageProjects, archive, projectSettings
         case projectDeletion, laneRename, laneDeletion, taskDeletion, moduleEditor, newModule, projectList
+        case noteDeletion, designDeletion
     }
 
     @ObservationIgnored private var isClosingPresentations = false
@@ -472,6 +520,8 @@ final class AppModel {
         if kept != .laneRename { laneBeingRenamed = nil }
         if kept != .laneDeletion { lanePendingDeletion = nil }
         if kept != .taskDeletion { taskPendingDeletion = nil }
+        if kept != .noteDeletion { notePendingDeletion = nil }
+        if kept != .designDeletion { designPendingDeletion = nil }
         if kept != .moduleEditor { moduleBeingEdited = nil }
         if kept != .newModule { isCreatingModule = false }
         if kept != .projectList { isShowingProjectList = false }

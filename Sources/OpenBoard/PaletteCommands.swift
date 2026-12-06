@@ -53,6 +53,12 @@ struct PaletteCommand: Identifiable {
                                keywords: "key labels") { $0.projectBeingEdited = project },
                 PaletteCommand(id: "module", title: "New Module in \(name)…", symbol: "shippingbox", shortcut: "⌃⌘M",
                                keywords: "create") { $0.newModule(in: project) },
+                PaletteCommand(id: "note", title: "New Note in \(name)", symbol: "note.text", shortcut: "⌃⌘N",
+                               keywords: "create page write document") { $0.createNote(in: project) },
+                PaletteCommand(id: "design", title: "New Design in \(name)", symbol: "pencil.and.scribble", shortcut: "⌃⌘D",
+                               keywords: "create diagram whiteboard draw architecture uml entity relation erd sketch") {
+                    $0.createDesign(in: project)
+                },
                 PaletteCommand(id: "archived-items", title: "Archived Work Items in \(name)…", symbol: "archivebox",
                                keywords: "restore") { $0.archiveProjectID = project.id },
                 PaletteCommand(id: "archive", title: "Archive \(name)", symbol: "archivebox", shortcut: "⌃⌘A") {

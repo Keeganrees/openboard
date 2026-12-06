@@ -45,6 +45,16 @@ struct AppCommands: Commands {
             Button("New Module…") { withSpace { $0.newModule(in: $1) } }
                 .keyboardShortcut("m", modifiers: [.command, .control])
                 .disabled(!hasSpace)
+            Button("New Note") { withSpace { $0.createNote(in: $1) } }
+                .keyboardShortcut("n", modifiers: [.command, .control])
+                .disabled(!hasSpace)
+            Button("Delete Note…") { if let model, let note = model.selectedNote { model.notePendingDeletion = note } }
+                .disabled(model?.selectedNote == nil || model?.projectTab != .notes)
+            Button("New Design") { withSpace { $0.createDesign(in: $1) } }
+                .keyboardShortcut("d", modifiers: [.command, .control])
+                .disabled(!hasSpace)
+            Button("Delete Design…") { if let model, let design = model.selectedDesign { model.designPendingDeletion = design } }
+                .disabled(model?.selectedDesign == nil || model?.projectTab != .designs)
             Divider()
             Button("Export Project…") { withSpace { DataTransfer.exportProject($1, from: $0) } }
                 .keyboardShortcut("e", modifiers: [.command, .option])
@@ -119,6 +129,15 @@ struct AppCommands: Commands {
                 .keyboardShortcut("s", modifiers: .command)
                 .disabled(model == nil)
             Divider()
+        }
+
+        CommandMenu("Format") {
+            TextStyleItems()
+                .disabled(MarkdownTextView.styleTarget == nil)
+        }
+
+        CommandMenu("Design") {
+            DesignMenuCommands(model: model)
         }
 
         CommandMenu("Task") {

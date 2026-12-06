@@ -6,17 +6,19 @@ use serde::{Deserialize, Serialize};
 use crate::db;
 use crate::error::CoreError;
 use crate::model::{
-    Cycle, DEFAULT_PROJECT_ICON, Lane, Module, PROJECT_COLORS, Pin, Project, TaskChange, TaskItem, TaskLabel,
-    normalized_key, normalized_theme_colors, required_text, suggested_key, validate_cycle_dates, validate_date,
+    Cycle, DEFAULT_PROJECT_ICON, Design, Lane, Module, Note, PROJECT_COLORS, Pin, Project, TaskChange, TaskItem,
+    TaskLabel, normalized_key, normalized_theme_colors, note_title, required_text, suggested_key, validate_cycle_dates,
+    validate_date,
 };
 
 const FORMAT: &str = "openboard";
 /// Version 2 added lanes, version 3 project keys, task numbers, labels, and five priorities,
-/// version 4 task types, cycles, and modules, version 5 project themes, version 6 sidebar pins, version 7 task history, version 8 archived tasks.
+/// version 4 task types, cycles, and modules, version 5 project themes, version 6 sidebar pins, version 7 task history, version 8 archived tasks,
+/// version 9 project notes, version 10 project designs.
 /// Older files still import:
 /// tasks land in lanes by status and get keys and numbers on the way in, and projects get the
 /// default theme.
-const VERSION: u32 = 8;
+const VERSION: u32 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum ImportMode {
@@ -51,6 +53,10 @@ struct ExportFile {
     pins: Vec<Pin>,
     #[serde(default)]
     history: Vec<TaskChange>,
+    #[serde(default)]
+    notes: Vec<Note>,
+    #[serde(default)]
+    designs: Vec<Design>,
 }
 
 pub(crate) fn export(connection: &Connection) -> Result<String, CoreError> {
@@ -81,6 +87,8 @@ fn export_projects(connection: &Connection, only: Option<&str>) -> Result<String
                 db::all_tasks(connection)?.into_iter().filter(|t| keep(&t.project_id)).map(|t| t.id).collect();
             db::task_changes(connection, None)?.into_iter().filter(|c| tasks.contains(&c.task_id)).collect()
         },
+        notes: db::notes(connection, only)?,
+        designs: db::designs(connection, only)?,
     };
     serde_json::to_string_pretty(&file).map_err(|error| CoreError::Storage { message: error.to_string() })
 }
@@ -93,7 +101,7 @@ pub(crate) fn import(connection: &mut Connection, json: &str, mode: ImportMode) 
     let transaction = connection.transaction()?;
     if mode == ImportMode::Replace {
         transaction.execute_batch(
-            "DELETE FROM task_change; DELETE FROM pin; DELETE FROM task; DELETE FROM label; DELETE FROM cycle; DELETE FROM module; \
+            "DELETE FROM design; DELETE FROM note; DELETE FROM task_change; DELETE FROM pin; DELETE FROM task; DELETE FROM label; DELETE FROM cycle; DELETE FROM module; \
              DELETE FROM lane; DELETE FROM project;",
         )?;
     }
@@ -151,6 +159,25 @@ pub(crate) fn import(connection: &mut Connection, json: &str, mode: ImportMode) 
             )));
         }
         db::upsert_module(&transaction, module)?;
+    }
+    for note in &file.notes {
+        if !db::project_exists(&transaction, &note.project_id)? {
+            return Err(CoreError::import(format!(
+                "Note '{}' belongs to a project that is not in the file.",
+                note_title(&note.body)
+            )));
+        }
+        db::upsert_note(&transaction, &Note { title: note_title(&note.body), ..note.clone() })?;
+    }
+    for design in &file.designs {
+        if !db::project_exists(&transaction, &design.project_id)? {
+            return Err(CoreError::import(format!(
+                "Design '{}' belongs to a project that is not in the file.",
+                design.name
+            )));
+        }
+        let name = required_text(&design.name, "Design name")?;
+        db::upsert_design(&transaction, &Design { name, ..design.clone() })?;
     }
     for project in &file.projects {
         if db::lanes(&transaction, &project.id)?.is_empty() {
@@ -336,11 +363,16 @@ mod tests {
         let homepage = store.tasks(website.id.clone()).unwrap().remove(0);
         store.update_task(TaskItem { cycle_id: Some(cycle.id), module_id: Some(module.id), ..homepage }).unwrap();
         store.create_task(lane(&store, &book.id, TaskStatus::Done).id, "Outline".into(), true).unwrap();
+        store.create_note(website.id.clone(), "# Plan\n\nSee [Launch](openboard://module/x).".into()).unwrap();
+        store.create_note(book.id.clone(), "# Chapters".into()).unwrap();
+        let map = store.create_design(website.id.clone(), "System map".into()).unwrap();
+        store.update_design_scene(map.id, r#"{"elements":[]}"#.into()).unwrap();
         store.set_project_archived(book.id, true).unwrap();
         store
     }
 
-    type Snapshot = (Vec<Project>, Vec<Lane>, Vec<TaskLabel>, Vec<Cycle>, Vec<Module>, Vec<TaskItem>);
+    type Snapshot =
+        (Vec<Project>, Vec<Lane>, Vec<TaskLabel>, Vec<Cycle>, Vec<Module>, Vec<TaskItem>, Vec<Note>, Vec<Design>);
 
     fn snapshot(store: &ProjectStore) -> Snapshot {
         let projects = store.projects(true).unwrap();
@@ -350,7 +382,9 @@ mod tests {
         let cycles = ids.iter().flat_map(|id| store.cycles(id.clone()).unwrap()).collect();
         let modules = ids.iter().flat_map(|id| store.modules(id.clone()).unwrap()).collect();
         let tasks = ids.iter().flat_map(|id| store.tasks(id.clone()).unwrap()).collect();
-        (projects, lanes, labels, cycles, modules, tasks)
+        let notes = ids.iter().flat_map(|id| store.notes(id.clone()).unwrap()).collect();
+        let designs = ids.iter().flat_map(|id| store.designs(id.clone()).unwrap()).collect();
+        (projects, lanes, labels, cycles, modules, tasks, notes, designs)
     }
 
     #[test]

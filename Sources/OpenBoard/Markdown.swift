@@ -7,10 +7,16 @@ import SwiftUI
 ///
 /// Covered: `#` headings, `-`/`*`/`+` bullets, numbered lists, `- [ ]` and `- [x]` checklists, `>`
 /// quotes, fenced code, `---` rules, and inline **bold**, *italic*, `code`, ~~strikethrough~~, and
-/// [links](https://example.com). ⌘B and ⌘I wrap the selection in bold or italic markers.
+/// [links](https://example.com). ⌘B and ⌘I wrap the selection in bold or italic markers, and
+/// Format › Title, Heading, Subheading, and Body (⌥⌘1, 2, 3, 0) set the line's heading level.
+///
+/// With a `completer` (project notes), `#` links a work item and `/` a module (`NoteReferences.swift`).
 struct MarkdownEditor: NSViewRepresentable {
     @Binding var text: String
     var placeholder = ""
+    /// Drawn on an empty `# ` first line, like "Untitled".
+    var titlePlaceholder: String?
+    var completer: ReferenceCompleter?
     /// Called when the editor gains (true) or loses (false) the keyboard.
     var onFocusChange: (Bool) -> Void = { _ in }
 
@@ -41,6 +47,9 @@ struct MarkdownEditor: NSViewRepresentable {
         view.minSize = NSSize(width: 0, height: 0)
         view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         view.placeholder = placeholder
+        view.titlePlaceholder = titlePlaceholder
+        // Links take their look from the styler: a plain link is underlined there, a reference is a chip.
+        view.linkTextAttributes = [.cursor: NSCursor.pointingHand]
         view.string = text
         view.typingAttributes = MarkdownStyler.baseAttributes
 
@@ -51,6 +60,7 @@ struct MarkdownEditor: NSViewRepresentable {
         scroll.hasHorizontalScroller = false
         scroll.autohidesScrollers = true
         context.coordinator.view = view
+        completer?.coordinator = context.coordinator
         context.coordinator.restyle()
         return scroll
     }
@@ -68,8 +78,10 @@ struct MarkdownEditor: NSViewRepresentable {
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         context.coordinator.parent = self
+        completer?.coordinator = context.coordinator
         guard let view = scroll.documentView as? MarkdownTextView else { return }
         view.placeholder = placeholder
+        view.titlePlaceholder = titlePlaceholder
         if view.string != text {
             let selection = view.selectedRanges
             // New text from outside (another work item, an agent): the old undo steps no longer fit it.
@@ -94,16 +106,147 @@ struct MarkdownEditor: NSViewRepresentable {
             guard let view else { return }
             parent.text = view.string
             restyle()
+            updateCompletion()
         }
 
         func textViewDidChangeSelection(_ notification: Notification) {
             guard let view else { return }
             if currentActiveRange(view) != activeRange { restyle() }
+            updateCompletion()
         }
 
         func focusChanged(_ isFocused: Bool) {
             restyle()
             parent.onFocusChange(isFocused)
+            if isFocused {
+                updateCompletion()
+            } else {
+                // Not at once: a click on the list takes the keyboard before its tap lands.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                    guard let self, self.view?.isFocused != true else { return }
+                    self.parent.completer?.query = nil
+                }
+            }
+        }
+
+        // MARK: References
+
+        /// Where the last list closed with Escape: typing on after that trigger doesn't reopen it.
+        private var dismissedTrigger: Int?
+
+        /// Opens, narrows, or closes the `#` or `/` list for the text before the caret. A trigger counts
+        /// at the start of a line or after a space, outside code, with no space typed after it.
+        func updateCompletion() {
+            guard let completer = parent.completer else { return }
+            guard let view, view.isFocused, let query = currentQuery(in: view) else {
+                completer.query = nil
+                dismissedTrigger = nil
+                return
+            }
+            if query.range.location == dismissedTrigger {
+                completer.query = nil
+                return
+            }
+            dismissedTrigger = nil
+            completer.query = query
+        }
+
+        private func currentQuery(in view: MarkdownTextView) -> ReferenceQuery? {
+            let selection = view.selectedRange()
+            guard selection.length == 0, let storage = view.textStorage else { return nil }
+            let text = view.string as NSString
+            let caret = selection.location
+            let lineStart = text.paragraphRange(for: NSRange(location: caret, length: 0)).location
+            let hash = UInt16(UnicodeScalar("#").value), slash = UInt16(UnicodeScalar("/").value)
+            var start = caret
+            while start > lineStart {
+                let character = text.character(at: start - 1)
+                if character == hash || character == slash || Self.isSpace(character) { break }
+                start -= 1
+            }
+            guard start > lineStart, caret - start <= 40 else { return nil }
+            let trigger = start - 1
+            let character = text.character(at: trigger)
+            guard character == hash || character == slash else { return nil }
+            guard trigger == lineStart || Self.isSpace(text.character(at: trigger - 1)) else { return nil }
+            if storage.attribute(.markdownCodeBlock, at: trigger, effectiveRange: nil) != nil { return nil }
+            let typed = text.substring(with: NSRange(location: start, length: caret - start))
+            return ReferenceQuery(
+                kind: character == hash ? .task : .module,
+                text: typed,
+                range: NSRange(location: trigger, length: caret - trigger),
+                anchor: view.lineRect(forCharacterAt: trigger)
+            )
+        }
+
+        private static func isSpace(_ character: unichar) -> Bool {
+            guard let scalar = UnicodeScalar(character) else { return false }
+            return CharacterSet.whitespacesAndNewlines.contains(scalar)
+        }
+
+        /// Replaces the `#` or `/` and what was typed after it with the chosen reference.
+        func insert(_ choice: ReferenceChoice) {
+            guard let view, let query = parent.completer?.query,
+                  NSMaxRange(query.range) <= (view.string as NSString).length
+            else { return }
+            view.window?.makeFirstResponder(view)
+            view.insertText(choice.reference.markdown(label: choice.label) + " ", replacementRange: query.range)
+            parent.completer?.query = nil
+        }
+
+        func focusFirstLine() {
+            guard let view else { return }
+            view.window?.makeFirstResponder(view)
+            let text = view.string as NSString
+            let first = text.paragraphRange(for: NSRange(location: 0, length: 0))
+            var end = NSMaxRange(first)
+            while end > first.location, Self.isSpace(text.character(at: end - 1)), text.character(at: end - 1) != 32 { end -= 1 }
+            view.setSelectedRange(NSRange(location: end, length: 0))
+        }
+
+        func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+            guard let completer = parent.completer, let query = completer.query else { return false }
+            switch selector {
+            case #selector(NSResponder.moveDown(_:)):
+                completer.moveSelection(by: 1)
+                return true
+            case #selector(NSResponder.moveUp(_:)):
+                completer.moveSelection(by: -1)
+                return true
+            case #selector(NSResponder.insertNewline(_:)), #selector(NSResponder.insertTab(_:)):
+                guard !completer.choices.isEmpty else {
+                    completer.query = nil
+                    return false
+                }
+                completer.choose(completer.selection)
+                return true
+            case #selector(NSResponder.cancelOperation(_:)), #selector(NSTextView.complete(_:)):
+                dismissedTrigger = query.range.location
+                completer.query = nil
+                return true
+            default:
+                return false
+            }
+        }
+
+        /// A click on a reference opens what it points at; other links open as usual.
+        func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
+            let url = (link as? URL) ?? (link as? String).flatMap(URL.init(string:))
+            guard let url, let reference = NoteReference(url: url) else { return false }
+            parent.completer?.open(reference)
+            return true
+        }
+
+        /// A reference is one piece: the caret steps over its hidden Markdown instead of into it.
+        func textView(
+            _ textView: NSTextView, willChangeSelectionFromCharacterRange old: NSRange,
+            toCharacterRange new: NSRange
+        ) -> NSRange {
+            guard new.length == 0, let view = textView as? MarkdownTextView,
+                  let reference = view.reference(containing: new.location)
+            else { return new }
+            let forward = new.location >= old.location
+            return NSRange(location: forward ? NSMaxRange(reference) : reference.location, length: 0)
         }
 
         private func currentActiveRange(_ view: MarkdownTextView) -> NSRange? {
@@ -162,15 +305,105 @@ struct MarkdownEditor: NSViewRepresentable {
 final class MarkdownTextView: NSTextView {
     weak var coordinator: MarkdownEditor.Coordinator?
     var placeholder = "" { didSet { needsDisplay = true } }
+    var titlePlaceholder: String? { didSet { needsDisplay = true } }
     private(set) var isFocused = false
+    /// The editor typed in last, for Format › Title and the others when the keyboard is elsewhere.
+    private static weak var lastFocused: MarkdownTextView?
 
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
         if accepted {
             isFocused = true
+            Self.lastFocused = self
             coordinator?.focusChanged(true)
         }
         return accepted
+    }
+
+    // MARK: Text styles
+
+    /// The editor Format › Title and the others change: the focused one, else the last one typed in
+    /// while it's still on screen.
+    static var styleTarget: MarkdownTextView? {
+        if let focused = NSApp.keyWindow?.firstResponder as? MarkdownTextView { return focused }
+        guard let last = lastFocused, last.window?.isVisible == true else { return nil }
+        return last
+    }
+
+    /// Makes the selected lines headings of `level` (1 to 3), or body text with 0.
+    static func applyHeading(_ level: Int) {
+        guard let view = styleTarget else { return }
+        view.window?.makeFirstResponder(view)
+        view.setHeading(level)
+    }
+
+    private static let headingPrefix = try! NSRegularExpression(pattern: #"^#{1,6}[ \t]+"#)
+
+    func setHeading(_ level: Int) {
+        let text = string as NSString
+        let selection = selectedRange()
+        var lines: [NSRange] = []
+        text.enumerateSubstrings(in: text.paragraphRange(for: selection), options: [.byParagraphs, .substringNotRequired]) { _, line, _, _ in
+            lines.append(line)
+        }
+        if lines.isEmpty { lines = [NSRange(location: text.length, length: 0)] }
+        let prefix = level > 0 ? String(repeating: "#", count: level) + " " : ""
+        var shift = 0
+        // Last line first, so earlier ranges stay right.
+        for line in lines.reversed() {
+            let raw = text.substring(with: line)
+            let existing = Self.headingPrefix.firstMatch(in: raw, range: NSRange(location: 0, length: (raw as NSString).length))?.range.length ?? 0
+            if existing == 0 && prefix.isEmpty { continue }
+            let replaced = NSRange(location: line.location, length: existing)
+            insertText(prefix, replacementRange: replaced)
+            if line.location <= selection.location { shift = (prefix as NSString).length - existing }
+        }
+        if lines.count == 1 {
+            setSelectedRange(NSRange(location: max(lines[0].location, selection.location + shift), length: selection.length))
+        }
+    }
+
+    // MARK: References
+
+    /// The reference whose Markdown holds `location` strictly inside it.
+    func reference(containing location: Int) -> NSRange? {
+        references(near: location).first { location > $0.location && location < NSMaxRange($0) }
+    }
+
+    private func references(near location: Int) -> [NSRange] {
+        let text = string as NSString
+        guard text.length > 0 else { return [] }
+        let line = text.paragraphRange(for: NSRange(location: min(location, text.length), length: 0))
+        return NoteReference.ranges(in: text.substring(with: line)).map {
+            NSRange(location: line.location + $0.whole.location, length: $0.whole.length)
+        }
+    }
+
+    /// Backspace after a reference, or Delete before one, removes all of it.
+    override func deleteBackward(_ sender: Any?) {
+        let selection = selectedRange()
+        if selection.length == 0, let reference = references(near: max(0, selection.location - 1)).first(where: { NSMaxRange($0) == selection.location }) {
+            setSelectedRange(reference)
+        }
+        super.deleteBackward(sender)
+    }
+
+    override func deleteForward(_ sender: Any?) {
+        let selection = selectedRange()
+        if selection.length == 0, let reference = references(near: selection.location).first(where: { $0.location == selection.location }) {
+            setSelectedRange(reference)
+        }
+        super.deleteForward(sender)
+    }
+
+    /// The line holding the character, in the view's coordinates.
+    func lineRect(forCharacterAt index: Int) -> CGRect {
+        guard let layout = layoutManager, let container = textContainer else { return .zero }
+        let glyph = layout.glyphIndexForCharacter(at: index)
+        var line = layout.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
+        let character = layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
+        line.origin.x = character.minX
+        return line.offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
     }
 
     override func resignFirstResponder() -> Bool {
@@ -246,6 +479,16 @@ final class MarkdownTextView: NSTextView {
             while let last = lines.last, last.isEmpty || last.trimmingCharacters(in: .whitespaces).hasPrefix("```") { lines.removeLast() }
             codeBlocks.append((panel, lines.joined(separator: "\n")))
         }
+        // References are chips: a rounded tint behind each label (a label can wrap onto two lines).
+        storage.enumerateAttribute(.markdownReference, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
+            guard value != nil else { return }
+            let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            layout.enumerateEnclosingRects(forGlyphRange: glyphs, withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0), in: container) { rect, _ in
+                let chip = rect.offsetBy(dx: self.textContainerOrigin.x, dy: self.textContainerOrigin.y).insetBy(dx: -3, dy: 0)
+                NSColor.controlAccentColor.withAlphaComponent(0.14).setFill()
+                NSBezierPath(roundedRect: chip, xRadius: 5, yRadius: 5).fill()
+            }
+        }
         window?.invalidateCursorRects(for: self)
     }
 
@@ -283,12 +526,33 @@ final class MarkdownTextView: NSTextView {
                 image.draw(in: NSRect(x: button.midX - size.width / 2, y: button.midY - size.height / 2, width: size.width, height: size.height))
             }
         }
+        drawTitlePlaceholder()
         guard string.isEmpty, !placeholder.isEmpty else { return }
         let attributes: [NSAttributedString.Key: Any] = [
             .font: MarkdownStyler.bodyFont,
             .foregroundColor: NSColor.tertiaryLabelColor,
         ]
         (placeholder as NSString).draw(at: NSPoint(x: textContainerInset.width, y: textContainerInset.height), withAttributes: attributes)
+    }
+}
+
+extension MarkdownTextView {
+    /// "Untitled" on a first line that is only `# `.
+    fileprivate func drawTitlePlaceholder() {
+        guard let titlePlaceholder, let layout = layoutManager, let container = textContainer else { return }
+        let text = string as NSString
+        let first = text.paragraphRange(for: NSRange(location: 0, length: 0))
+        let line = text.substring(with: first).trimmingCharacters(in: .newlines)
+        guard line.hasPrefix("#"), line.dropFirst().allSatisfy({ $0 == " " || $0 == "\t" }), line.count > 1 else { return }
+        let glyphs = layout.glyphRange(forCharacterRange: NSRange(location: 0, length: (line as NSString).length), actualCharacterRange: nil)
+        let fragment = layout.lineFragmentUsedRect(forGlyphAt: 0, effectiveRange: nil)
+        let marker = layout.boundingRect(forGlyphRange: glyphs, in: container)
+        let x = (isFocused && selectedRange().location <= first.length ? marker.maxX : 0) + textContainerOrigin.x
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: MarkdownStyler.headingFont(level: 1),
+            .foregroundColor: NSColor.tertiaryLabelColor,
+        ]
+        (titlePlaceholder as NSString).draw(at: NSPoint(x: x, y: fragment.minY + textContainerOrigin.y), withAttributes: attributes)
     }
 }
 
@@ -299,6 +563,8 @@ extension NSAttributedString.Key {
     static let markdownSymbol = NSAttributedString.Key("OAMarkdownSymbol")
     /// The number of the code block a line belongs to, its fence lines included.
     static let markdownCodeBlock = NSAttributedString.Key("OAMarkdownCodeBlock")
+    /// The label of a reference to a work item or module, drawn on a chip.
+    static let markdownReference = NSAttributedString.Key("OAMarkdownReference")
 }
 
 /// Sets the attributes Live Preview needs: styles everywhere, and hidden characters and symbols on
@@ -416,6 +682,11 @@ enum MarkdownStyler {
         return style
     }()
 
+    static func headingFont(level: Int) -> NSFont {
+        let size: CGFloat = [22, 18, 16, 15, 14, 14][min(max(level, 1), 6) - 1]
+        return NSFont.systemFont(ofSize: size, weight: .semibold)
+    }
+
     private static func styleLine(_ storage: NSTextStorage, raw: String, line: NSRange, isActive: Bool) {
         let local = NSRange(location: 0, length: (raw as NSString).length)
         func absolute(_ range: NSRange) -> NSRange { NSRange(location: line.location + range.location, length: range.length) }
@@ -429,8 +700,7 @@ enum MarkdownStyler {
 
         if let match = heading.firstMatch(in: raw, range: local) {
             let level = match.range(at: 1).length
-            let size: CGFloat = [22, 18, 16, 15, 14, 14][level - 1]
-            storage.addAttribute(.font, value: NSFont.systemFont(ofSize: size, weight: .semibold), range: line)
+            storage.addAttribute(.font, value: headingFont(level: level), range: line)
             dim(match.range)
             hide(match.range)
             contentStart = match.range.length
@@ -530,10 +800,25 @@ enum MarkdownStyler {
         for match in link.matches(in: raw, range: content) where outsideCode(match.range) {
             let label = match.range(at: 1)
             let target = (raw as NSString).substring(with: match.range(at: 2))
+            // A reference to a work item or module: only its label shows, even on the line being
+            // edited, and the caret steps over it as one piece (`MarkdownEditor.Coordinator`).
+            if let url = URL(string: target), NoteReference(url: url) != nil {
+                storage.addAttributes([
+                    .link: url, .foregroundColor: NSColor.controlAccentColor, .markdownReference: true,
+                ], range: absolute(label))
+                let open = NSRange(location: match.range.location, length: 1)
+                let close = NSRange(location: NSMaxRange(label), length: NSMaxRange(match.range) - NSMaxRange(label))
+                for marker in [open, close] {
+                    storage.addAttribute(.markdownHidden, value: true, range: absolute(marker))
+                }
+                continue
+            }
             if let url = URL(string: target) {
                 storage.addAttribute(.link, value: url, range: absolute(label))
             }
-            storage.addAttribute(.foregroundColor, value: NSColor.linkColor, range: absolute(label))
+            storage.addAttributes([
+                .foregroundColor: NSColor.linkColor, .underlineStyle: NSUnderlineStyle.single.rawValue,
+            ], range: absolute(label))
             let open = NSRange(location: match.range.location, length: 1)
             let close = NSRange(location: NSMaxRange(label), length: NSMaxRange(match.range) - NSMaxRange(label))
             for marker in [open, close] {

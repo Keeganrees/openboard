@@ -16,6 +16,8 @@ struct ProjectView: View {
                 case .workItems: WorkItemsView(model: model)
                 case .modules: ModulesView(model: model)
                 case .labels: LabelsView(model: model)
+                case .notes: NotesView(model: model, project: project)
+                case .designs: DesignsView(model: model, project: project)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -36,6 +38,25 @@ private struct ProjectHeader: View {
             Label(model.projectTab.title, systemImage: model.projectTab.symbol)
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
+                // In a note or a design, the tab goes back to the list of them.
+                .onTapGesture {
+                    if model.projectTab == .notes { model.selectedNoteID = nil }
+                    if model.projectTab == .designs { model.selectedDesignID = nil }
+                }
+            if model.projectTab == .notes, let note = model.selectedNote {
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                Text(note.title)
+                    .font(.system(size: 13))
+                    .lineLimit(1)
+            }
+            if model.projectTab == .designs, let design = model.selectedDesign {
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                DesignTitle(model: model, design: design)
+            }
             if model.projectTab == .workItems {
                 ActiveScopeChips(model: model)
             }
@@ -84,6 +105,10 @@ private struct TabActions: View {
         case .labels:
             Button("Edit Labels") { model.projectBeingEdited = project }
                 .glassButton(prominent: true)
+        case .notes:
+            NoteActions(model: model, project: project)
+        case .designs:
+            DesignActions(model: model, project: project)
         }
     }
 }
