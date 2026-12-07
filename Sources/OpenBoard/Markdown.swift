@@ -862,73 +862,77 @@ final class MarkdownTextView: NSTextView {
 }
 
 extension MarkdownTextView {
-    /// A faint line from each list number down to the next one at the same indent (1. to 2., 2. to 3.),
-    /// under the first digit. Text between them stays independent: the line pauses beside any line of
-    /// text that reaches under it and runs on through the empty space. Code blocks have no numbers marked.
+    /// A line under each list number, down beside the lines its item owns to just above the next
+    /// number at its indent (1. to 2.), or to the foot of the last item's last line. The styler indents
+    /// those lines past the number (`MarkdownStyler.styleNumberedItems`), so the line runs unbroken;
+    /// it pauses only beside a code block or picture, which span the note.
     fileprivate func drawNumberGuides(layout: NSLayoutManager, container: NSTextContainer, storage: NSTextStorage) {
-        // The last number seen at each indent (its first digit's left edge): its digit rect and line's end.
-        var last: [Int: (number: Int, digit: NSRect, lineEnd: Int)] = [:]
-        let text = storage.string as NSString
         let origin = textContainerOrigin
+        let gap: CGFloat = 4
+        func digitRect(at location: Int) -> NSRect {
+            let glyphs = layout.glyphRange(forCharacterRange: NSRange(location: location, length: 1), actualCharacterRange: nil)
+            return layout.boundingRect(forGlyphRange: glyphs, in: container).offsetBy(dx: origin.x, dy: origin.y)
+        }
+        var wide = codeBlocks.map(\.panel)
+        storage.enumerateAttribute(.markdownImage, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
+            if value != nil, let frame = pictureFrame(for: range) { wide.append(frame) }
+        }
         let path = NSBezierPath()
         storage.enumerateAttribute(.markdownNumber, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
-            guard let number = value as? Int else { return }
-            let glyph = layout.glyphRange(forCharacterRange: NSRange(location: range.location, length: 1), actualCharacterRange: nil)
-            let digit = layout.boundingRect(forGlyphRange: glyph, in: container).offsetBy(dx: origin.x, dy: origin.y)
-            let indent = Int(digit.minX.rounded())
-            // A shallower number ends the lists nested under it.
-            last = last.filter { $0.key <= indent }
-            if let previous = last[indent], previous.number + 1 == number {
-                let lineX = previous.digit.midX
-                // The lines between the two numbers that put text under the line are gaps in it.
-                var gaps: [ClosedRange<CGFloat>] = []
-                let between = NSRange(location: previous.lineEnd, length: max(0, text.paragraphRange(for: range).location - previous.lineEnd))
-                if between.length > 0 {
-                    let glyphs = layout.glyphRange(forCharacterRange: between, actualCharacterRange: nil)
-                    layout.enumerateLineFragments(forGlyphRange: glyphs) { _, used, _, _, _ in
-                        let used = used.offsetBy(dx: origin.x, dy: origin.y)
-                        if used.width > 1, used.minX <= lineX + 3, used.maxX >= lineX - 3 {
-                            gaps.append((used.minY - 3)...(used.maxY + 3))
-                        }
-                    }
-                }
-                var y = previous.digit.maxY + 3
-                let bottom = digit.minY - 3
-                for gap in gaps.sorted(by: { $0.lowerBound < $1.lowerBound }) where gap.upperBound > y {
-                    if gap.lowerBound - y > 2 {
-                        path.move(to: NSPoint(x: lineX, y: y))
-                        path.line(to: NSPoint(x: lineX, y: min(gap.lowerBound, bottom)))
-                    }
-                    y = max(y, gap.upperBound)
-                }
-                if bottom - y > 2 {
-                    path.move(to: NSPoint(x: lineX, y: y))
-                    path.line(to: NSPoint(x: lineX, y: bottom))
-                }
+            guard let guide = value as? NumberGuide, guide.end < storage.length else { return }
+            let digit = digitRect(at: range.location)
+            let lineX = digit.midX
+            let top = digit.maxY + gap
+            let bottom: CGFloat
+            if guide.toNumber {
+                bottom = digitRect(at: guide.end).minY - gap
+            } else {
+                let glyph = layout.glyphIndexForCharacter(at: guide.end)
+                bottom = layout.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil).maxY + origin.y
             }
-            last[indent] = (number, digit, NSMaxRange(text.paragraphRange(for: range)))
+            guard bottom - top > 2 else { return }
+            // Code blocks and pictures span the note, so the line pauses beside them.
+            let gaps = wide.filter { $0.minX <= lineX + 3 && $0.maxX >= lineX - 3 }.map { ($0.minY - gap)...($0.maxY + gap) }
+            var y = top
+            for pause in gaps.sorted(by: { $0.lowerBound < $1.lowerBound }) where pause.upperBound > y && pause.lowerBound < bottom {
+                if pause.lowerBound - y > 2 {
+                    path.move(to: NSPoint(x: lineX, y: y))
+                    path.line(to: NSPoint(x: lineX, y: pause.lowerBound))
+                }
+                y = max(y, pause.upperBound)
+            }
+            if bottom - y > 2 {
+                path.move(to: NSPoint(x: lineX, y: y))
+                path.line(to: NSPoint(x: lineX, y: bottom))
+            }
         }
         guard !path.isEmpty else { return }
-        path.lineWidth = 1
+        path.lineWidth = 1.5
         path.lineCapStyle = .round
-        NSColor.tertiaryLabelColor.withAlphaComponent(0.45).setStroke()
+        NSColor.tertiaryLabelColor.withAlphaComponent(0.8).setStroke()
         path.stroke()
+    }
+
+    /// Where a picture line's picture is drawn: at the foot of its line fragment, as wide as fits.
+    fileprivate func pictureFrame(for range: NSRange) -> NSRect? {
+        guard range.length > 0, let layout = layoutManager, let container = textContainer, let storage = textStorage,
+              let id = storage.attribute(.markdownImage, at: range.location, effectiveRange: nil) as? String,
+              let image = images?.image(id) else { return nil }
+        let glyph = layout.glyphIndexForCharacter(at: NSMaxRange(range) - 1)
+        let fragment = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        let size = NoteImages.displaySize(of: image, width: container.size.width)
+        return NSRect(
+            x: textContainerOrigin.x + fragment.minX,
+            y: textContainerOrigin.y + fragment.maxY - Self.pictureGap - size.height,
+            width: size.width, height: size.height
+        )
     }
 
     /// Each picture line's picture, at the foot of its line fragment (`layoutManager(_:shouldSetLineFragmentRect:…)`).
     fileprivate func drawPictures(in dirty: NSRect) {
-        guard let images, let layout = layoutManager, let container = textContainer, let storage = textStorage else { return }
+        guard let images, let storage = textStorage else { return }
         storage.enumerateAttribute(.markdownImage, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
-            guard let id = value as? String, range.length > 0, let image = images.image(id) else { return }
-            let glyph = layout.glyphIndexForCharacter(at: NSMaxRange(range) - 1)
-            let fragment = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
-            let size = NoteImages.displaySize(of: image, width: container.size.width)
-            let frame = NSRect(
-                x: textContainerOrigin.x + fragment.minX,
-                y: textContainerOrigin.y + fragment.maxY - Self.pictureGap - size.height,
-                width: size.width, height: size.height
-            )
-            guard frame.intersects(dirty) else { return }
+            guard let id = value as? String, let image = images.image(id), let frame = pictureFrame(for: range), frame.intersects(dirty) else { return }
             let shape = NSBezierPath(roundedRect: frame, xRadius: 8, yRadius: 8)
             NSGraphicsContext.saveGraphicsState()
             shape.addClip()
@@ -972,8 +976,19 @@ extension NSAttributedString.Key {
     static let markdownReference = NSAttributedString.Key("OAMarkdownReference")
     /// A picture line: the id of the picture drawn under (or in place of) its Markdown.
     static let markdownImage = NSAttributedString.Key("OAMarkdownImage")
-    /// A numbered list item's number (on its digits), for the faint line that joins it to the next one.
+    /// A numbered list item's number (on its digits): a `NumberGuide`, for the line drawn under it.
     static let markdownNumber = NSAttributedString.Key("OAMarkdownNumber")
+}
+
+/// Where the line under a list number ends: just above the next number (`toNumber`), or at the foot
+/// of the line holding the character at `end`, the last line the item owns.
+final class NumberGuide: NSObject {
+    let end: Int
+    let toNumber: Bool
+    init(end: Int, toNumber: Bool) {
+        self.end = end
+        self.toNumber = toNumber
+    }
 }
 
 /// The editor's type sizes. A `# ` first line is the title (a project note's name).
@@ -1115,6 +1130,7 @@ enum MarkdownStyler {
             styleLine(storage, raw: raw, line: line, isActive: isActive, scale: scale)
         }
         if inFence { blocks.append((NSRange(location: codeStart, length: max(0, text.length - codeStart)), language)) }
+        styleNumberedItems(storage)
         for (range, language) in blocks where range.length > 0 {
             for token in CodeHighlighter.tokens(in: text.substring(with: range), language: language) {
                 let colored = NSRange(location: range.location + token.range.location, length: token.range.length)
@@ -1154,6 +1170,118 @@ enum MarkdownStyler {
         style.lineSpacing = 2
         return style
     }()
+
+    /// A numbered item owns the lines under it: every line up to the next number at its indent
+    /// (1. to 2.), or, for the last item, the lines indented under it (and a paragraph running on
+    /// straight after it). Those lines are indented to start where the item's text starts, so the
+    /// guide under the number (`MarkdownTextView.drawNumberGuides`) runs down beside them unbroken.
+    /// Code blocks and pictures keep their place; the guide pauses beside them.
+    private static func styleNumberedItems(_ storage: NSTextStorage) {
+        struct Line {
+            let range: NSRange
+            /// Leading spaces and tabs.
+            let leading: NSRange
+            let isBlank: Bool
+            let codeBlock: Int?
+            let isPicture: Bool
+            /// The digits and the whole marker ("2. "), in the document.
+            let number: (value: Int, digits: NSRange, marker: NSRange)?
+            /// A heading, list item, quote, rule, fence, or picture: never a paragraph running on.
+            let startsBlock: Bool
+        }
+        let text = storage.string as NSString
+        var lines: [Line] = []
+        text.enumerateSubstrings(in: NSRange(location: 0, length: text.length), options: [.byParagraphs, .substringNotRequired]) { _, range, _, _ in
+            let raw = text.substring(with: range)
+            let local = NSRange(location: 0, length: (raw as NSString).length)
+            func absolute(_ r: NSRange) -> NSRange { NSRange(location: range.location + r.location, length: r.length) }
+            let codeBlock = range.length > 0 ? storage.attribute(.markdownCodeBlock, at: range.location, effectiveRange: nil) as? Int : nil
+            let isPicture = range.length > 0 && storage.attribute(.markdownImage, at: range.location, effectiveRange: nil) != nil
+            var number: (value: Int, digits: NSRange, marker: NSRange)?
+            if codeBlock == nil, !isPicture, let match = numbered.firstMatch(in: raw, range: local),
+               let value = Int((raw as NSString).substring(with: match.range(at: 2))) {
+                let digits = match.range(at: 2)
+                number = (value, absolute(digits), absolute(NSRange(location: digits.location, length: NSMaxRange(match.range) - digits.location)))
+            }
+            let startsBlock = codeBlock != nil || isPicture || number != nil
+                || [heading, check, bullet, quote, rule, fence].contains { $0.firstMatch(in: raw, range: local) != nil }
+            let leading = (raw as NSString).range(of: "^[ \\t]*", options: .regularExpression)
+            lines.append(Line(
+                range: range, leading: absolute(leading), isBlank: raw.trimmingCharacters(in: .whitespaces).isEmpty,
+                codeBlock: codeBlock, isPicture: isPicture, number: number, startsBlock: startsBlock
+            ))
+        }
+        guard lines.contains(where: { $0.number != nil }) else { return }
+
+        // Widths as drawn, trailing spaces included (a measured string drops them, so measure with an x after).
+        func width(_ range: NSRange) -> CGFloat {
+            guard range.length > 0 else { return 0 }
+            let measured = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: range))
+            let x = NSAttributedString(string: "x", attributes: storage.attributes(at: NSMaxRange(range) - 1, effectiveRange: nil))
+            let plain = x.size().width
+            measured.append(x)
+            return measured.size().width - plain
+        }
+        var indent = [CGFloat](repeating: 0, count: lines.count)
+        var hang = [CGFloat?](repeating: nil, count: lines.count)
+        for (index, line) in lines.enumerated() {
+            guard let number = line.number else { continue }
+            // The next number at this indent, if the list goes on before a shallower number ends it.
+            var sibling: Int?
+            for next in lines.indices.dropFirst(index + 1) {
+                guard let other = lines[next].number else { continue }
+                if lines[next].leading.length < line.leading.length { break }
+                if lines[next].leading.length == line.leading.length {
+                    if other.value == number.value + 1 { sibling = next }
+                    break
+                }
+            }
+            // The lines the item owns.
+            var last = index
+            if let sibling {
+                last = sibling - 1
+                while last > index, lines[last].isBlank { last -= 1 }
+            } else {
+                var afterBlank = false
+                var block: Int?
+                for next in lines.indices.dropFirst(index + 1) {
+                    let candidate = lines[next]
+                    if candidate.isBlank { afterBlank = true; continue }
+                    let owned = (block != nil && candidate.codeBlock == block)
+                        || candidate.leading.length > line.leading.length
+                        || (!afterBlank && !candidate.startsBlock)
+                    guard owned else { break }
+                    block = candidate.codeBlock ?? block
+                    last = next
+                    afterBlank = false
+                }
+            }
+            // The item's text starts after its marker; its own lines wrap to there, and the lines it owns start there.
+            let content = indent[index] + width(line.leading) + width(number.marker)
+            hang[index] = content
+            if last > index {
+                for owned in (index + 1)...last where !lines[owned].isBlank && lines[owned].codeBlock == nil && !lines[owned].isPicture {
+                    let start = indent[owned] + width(lines[owned].leading)
+                    if start < content { indent[owned] += content - start }
+                }
+            }
+            let guide: NumberGuide? = if let sibling, let next = lines[sibling].number {
+                NumberGuide(end: next.digits.location, toNumber: true)
+            } else if last > index {
+                NumberGuide(end: NSMaxRange(lines[last].range) - 1, toNumber: false)
+            } else {
+                nil
+            }
+            if let guide { storage.addAttribute(.markdownNumber, value: guide, range: number.digits) }
+        }
+        for (index, line) in lines.enumerated() where line.range.length > 0 && (indent[index] > 0 || hang[index] != nil) {
+            let current = storage.attribute(.paragraphStyle, at: line.range.location, effectiveRange: nil) as? NSParagraphStyle ?? .default
+            let style = current.mutableCopy() as! NSMutableParagraphStyle
+            style.firstLineHeadIndent += indent[index]
+            style.headIndent = max(style.headIndent + indent[index], hang[index] ?? indent[index] + width(line.leading))
+            storage.addAttribute(.paragraphStyle, value: style, range: line.range)
+        }
+    }
 
     private static func styleLine(_ storage: NSTextStorage, raw: String, line: NSRange, isActive: Bool, scale: MarkdownScale) {
         let codeFont = scale.codeFont
@@ -1202,10 +1330,6 @@ enum MarkdownStyler {
             contentStart = match.range.length
         } else if let match = numbered.firstMatch(in: raw, range: local) {
             storage.addAttribute(.foregroundColor, value: NSColor.secondaryLabelColor, range: absolute(match.range))
-            let digits = match.range(at: 2)
-            if let number = Int((raw as NSString).substring(with: digits)) {
-                storage.addAttribute(.markdownNumber, value: number, range: absolute(digits))
-            }
             contentStart = match.range.length
         } else if let match = quote.firstMatch(in: raw, range: local) {
             dim(match.range)

@@ -31,6 +31,29 @@ extension SnapshotRunner {
         type("Code and pictures")
         newline()
         newline()
+        // Typed on the keyboard, as key events (the first / opens the module list).
+        window.makeFirstResponder(editor)
+        for _ in 0..<3 {
+            for down in [true, false] {
+                if let event = NSEvent.keyEvent(
+                    with: down ? .keyDown : .keyUp, location: .zero, modifierFlags: [], timestamp: 0,
+                    windowNumber: window.windowNumber, context: nil, characters: "/", charactersIgnoringModifiers: "/",
+                    isARepeat: false, keyCode: 44
+                ) { window.sendEvent(event) }
+            }
+            try? await Task.sleep(for: .milliseconds(150))
+        }
+        let keyed = currentLine()
+        log("CODE /// typed opens -> line \(keyed.debugDescription), first responder editor \(window.firstResponder === editor)")
+        editor.insertText("", replacementRange: (editor.string as NSString).paragraphRange(for: editor.selectedRange()))
+        let listStart = editor.selectedRange().location
+        type("1. Step one")
+        newline()
+        let listLine = currentLine()
+        slashes()
+        log("CODE /// in a list -> after Return \(listLine.debugDescription), line \(currentLine().debugDescription), all \(editor.string.debugDescription)")
+        editor.insertText("", replacementRange: NSRange(location: listStart, length: (editor.string as NSString).length - listStart))
+
         // /// opens a block at once; a language follows.
         slashes()
         let opened = currentLine()
