@@ -4,8 +4,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::error::CoreError;
 use crate::model::{
-    Cycle, DEFAULT_PROJECT_ICON, Design, Lane, Module, Note, PROJECT_COLORS, Pin, PinKind, Project, TaskChange,
-    TaskItem, TaskLabel, TaskStatus, note_title, suggested_key,
+    Cycle, DEFAULT_PROJECT_ICON, Design, Lane, Module, Note, NoteImage, PROJECT_COLORS, Pin, PinKind, Project,
+    TaskChange, TaskItem, TaskLabel, TaskStatus, note_title, suggested_key,
 };
 
 type Migration = fn(&Connection) -> Result<(), CoreError>;
@@ -21,6 +21,7 @@ const MIGRATIONS: &[Migration] = &[
     add_task_archive,
     add_notes,
     add_designs,
+    add_note_images,
 ];
 
 pub(crate) const DEFAULT_LANES: [(&str, TaskStatus); 4] = [
@@ -319,6 +320,72 @@ pub(crate) fn upsert_note(conn: &Connection, note: &Note) -> Result<(), CoreErro
     )?
     .execute(params![note.id, note.project_id, note.body, note.sort_order, note.created_at, note.updated_at])?;
     Ok(())
+}
+
+/// Pictures pasted into project notes. They belong to the project, not one note, so a picture copied
+/// from one note into another keeps working.
+fn add_note_images(conn: &Connection) -> Result<(), CoreError> {
+    conn.execute_batch(
+        r"
+        CREATE TABLE note_image (
+            id          TEXT PRIMARY KEY,
+            project_id  TEXT NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+            mime        TEXT NOT NULL,
+            data        BLOB NOT NULL,
+            created_at  INTEGER NOT NULL
+        );
+        CREATE INDEX note_image_by_project ON note_image (project_id);
+        ",
+    )?;
+    Ok(())
+}
+
+const NOTE_IMAGE_COLUMNS: &str = "id, project_id, mime, data, created_at";
+
+fn note_image_from_row(row: &Row) -> rusqlite::Result<NoteImage> {
+    Ok(NoteImage {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        mime: row.get(2)?,
+        data: row.get(3)?,
+        created_at: row.get(4)?,
+    })
+}
+
+pub(crate) fn note_image(conn: &Connection, id: &str) -> Result<NoteImage, CoreError> {
+    let sql = format!("SELECT {NOTE_IMAGE_COLUMNS} FROM note_image WHERE id = ?1");
+    conn.query_row(&sql, [id], note_image_from_row).optional()?.ok_or_else(|| CoreError::not_found(id))
+}
+
+/// A project's pictures; `None` gives every project's.
+pub(crate) fn note_images(conn: &Connection, project_id: Option<&str>) -> Result<Vec<NoteImage>, CoreError> {
+    let sql = format!(
+        "SELECT {NOTE_IMAGE_COLUMNS} FROM note_image WHERE ?1 IS NULL OR project_id = ?1 ORDER BY project_id, created_at, id"
+    );
+    let images = conn.prepare_cached(&sql)?.query_map([project_id], note_image_from_row)?.collect::<Result<_, _>>()?;
+    Ok(images)
+}
+
+pub(crate) fn upsert_note_image(conn: &Connection, image: &NoteImage) -> Result<(), CoreError> {
+    conn.prepare_cached(
+        "INSERT INTO note_image (id, project_id, mime, data, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (id) DO UPDATE SET
+             project_id = excluded.project_id, mime = excluded.mime, data = excluded.data,
+             created_at = excluded.created_at",
+    )?
+    .execute(params![image.id, image.project_id, image.mime, image.data, image.created_at])?;
+    Ok(())
+}
+
+/// Deletes pictures that no note's text points at.
+pub(crate) fn prune_note_images(conn: &Connection) -> Result<usize, CoreError> {
+    let deleted = conn.execute(
+        "DELETE FROM note_image WHERE NOT EXISTS (
+             SELECT 1 FROM note WHERE instr(note.body, 'openboard://image/' || note_image.id) > 0
+         )",
+        [],
+    )?;
+    Ok(deleted)
 }
 
 /// Project designs: whiteboards listed under Designs in the sidebar.

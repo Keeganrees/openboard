@@ -122,6 +122,8 @@ struct AppCommands: Commands {
             }
             .disabled(model?.projects.isEmpty ?? true)
             Divider()
+            ZoomCommands(model: model)
+            Divider()
             Button(model?.showsPageFrame == false ? "Show Page Frame" : "Hide Page Frame") { model?.showsPageFrame.toggle() }
                 .keyboardShortcut("f", modifiers: [.command, .option])
                 .disabled(model == nil)
@@ -133,6 +135,9 @@ struct AppCommands: Commands {
 
         CommandMenu("Format") {
             TextStyleItems()
+                .disabled(MarkdownTextView.styleTarget == nil)
+            Divider()
+            CodeBlockItems()
                 .disabled(MarkdownTextView.styleTarget == nil)
         }
 

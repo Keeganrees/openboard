@@ -244,6 +244,42 @@ pub struct Note {
 
 pub(crate) const UNTITLED_NOTE: &str = "Untitled";
 
+/// A picture pasted into a project's notes. A note shows it with `![](openboard://image/<id>)`; the
+/// bytes live here, so typing in the note never rewrites them. Export files carry them as base64.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct NoteImage {
+    pub id: String,
+    pub project_id: String,
+    /// One of `NOTE_IMAGE_TYPES`.
+    pub mime: String,
+    #[serde(with = "crate::base64")]
+    pub data: Vec<u8>,
+    pub created_at: i64,
+}
+
+/// The picture formats notes keep as they come; the app turns anything else into PNG first.
+pub(crate) const NOTE_IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+/// The largest picture a note takes, in bytes.
+pub(crate) const NOTE_IMAGE_LIMIT: usize = 25 * 1024 * 1024;
+
+/// Checks a picture's type and size before it's stored.
+pub(crate) fn validate_note_image(mime: &str, data: &[u8]) -> Result<(), CoreError> {
+    if !NOTE_IMAGE_TYPES.contains(&mime) {
+        return Err(CoreError::invalid(format!("Notes take PNG, JPEG, GIF, or WebP pictures, not {mime}.")));
+    }
+    if data.is_empty() {
+        return Err(CoreError::invalid("The picture is empty."));
+    }
+    if data.len() > NOTE_IMAGE_LIMIT {
+        return Err(CoreError::invalid(format!(
+            "The picture is {} MB; notes take pictures up to {} MB.",
+            data.len().div_ceil(1024 * 1024),
+            NOTE_IMAGE_LIMIT / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
+
 /// A project design: a whiteboard of shapes, arrows, and text (architecture, entity relation, and
 /// UML diagrams). The app owns the scene's JSON; the core stores it as it comes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]

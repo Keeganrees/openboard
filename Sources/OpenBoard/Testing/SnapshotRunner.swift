@@ -37,6 +37,7 @@ enum SnapshotRunner {
                 SnapshotPage(name: "kanban-dragging", destination: destination, dragsTask: true),
                 SnapshotPage(name: "kanban-filtered", destination: destination, priorities: [.urgent, .high]),
                 SnapshotPage(name: "list", destination: destination, layout: .list),
+                SnapshotPage(name: "gantt", destination: destination, layout: .gantt),
                 SnapshotPage(name: "labels", destination: destination, tab: .labels),
                 SnapshotPage(name: "modules", destination: destination, tab: .modules),
                 SnapshotPage(name: "notes", destination: destination, tab: .notes),
@@ -80,6 +81,14 @@ enum SnapshotRunner {
         await checkReturnCreates(model: model, window: window)
         await captureLivePreview(model: model, window: window, output: output)
         await checkNoteReferences(model: model, window: window, output: output)
+        await checkNoteCodeAndPictures(model: model, window: window, output: output, log: log) { name in
+            for (mode, appearance) in modes {
+                NSApp.appearance = NSAppearance(named: appearance)
+                try? await Task.sleep(for: .milliseconds(600))
+                capture(window, to: output.appending(path: "\(name)-\(mode).png"))
+            }
+            NSApp.appearance = NSAppearance(named: .aqua)
+        }
         await DesignChecks.run(model: model, window: window, output: output, capture: capture, log: log)
         await checkOpenInSheet(model: model, window: window, output: output)
 
@@ -225,6 +234,38 @@ enum SnapshotRunner {
         editor.setSelectedRange(NSRange(location: moduleEnd, length: 0))
         editor.deleteBackward(nil)
         log("NOTES backspace after a link -> module link gone \(!editor.string.contains("openboard://module/")), text before it kept \(editor.string.contains("and "))")
+        // ⌘= and ⌘- through the View menu: the note's body text grows and shrinks.
+        func bodySize() -> CGFloat {
+            let at = max(editor.string.count - 1, 0)
+            return (editor.textStorage?.attribute(.font, at: at, effectiveRange: nil) as? NSFont)?.pointSize ?? 0
+        }
+        let actual = bodySize()
+        press("=", .command)
+        press("=", .command)
+        try? await Task.sleep(for: .milliseconds(400))
+        let zoomedIn = bodySize()
+        for (mode, appearance) in modes {
+            NSApp.appearance = NSAppearance(named: appearance)
+            try? await Task.sleep(for: .milliseconds(600))
+            capture(window, to: output.appending(path: "note-zoom-\(mode).png"))
+        }
+        press("-", .command)
+        press("-", .command)
+        press("-", .command)
+        try? await Task.sleep(for: .milliseconds(400))
+        let zoomedOut = bodySize()
+        // View › Actual Size, chosen from the menu: a made-up ⇧⌘0 press matches Home's ⌘0 first.
+        func item(_ title: String, in menu: NSMenu?) -> (NSMenu, Int)? {
+            guard let menu else { return nil }
+            if let index = menu.items.firstIndex(where: { $0.title == title }) { return (menu, index) }
+            return menu.items.lazy.compactMap { item(title, in: $0.submenu) }.first
+        }
+        if let (menu, index) = item("Actual Size", in: NSApp.mainMenu) {
+            menu.update()
+            menu.performActionForItem(at: index)
+        }
+        try? await Task.sleep(for: .milliseconds(400))
+        log("NOTES zoom -> body \(actual) pt, ⌘=⌘= \(zoomedIn), ⌘-⌘-⌘- \(zoomedOut), Actual Size \(bodySize()), saved \(model.noteZoom)")
         if let note = model.selectedNote { model.deleteNote(note) }
     }
 

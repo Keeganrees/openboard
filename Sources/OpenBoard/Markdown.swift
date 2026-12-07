@@ -11,16 +11,34 @@ import SwiftUI
 /// Format › Title, Heading, Subheading, and Body (⌥⌘1, 2, 3, 0) set the line's heading level.
 ///
 /// With a `completer` (project notes), `#` links a work item and `/` a module (`NoteReferences.swift`).
+/// With `images` (project notes), pasted or dropped pictures go in the note (`NoteImages.swift`).
+///
+/// Code blocks: `///` on an empty line opens one (it becomes a ```` ``` ```` fence; type a language
+/// after it), and a line of only `///` closes it on Return. Inside, Return keeps the indent and Tab
+/// indents; the code is colored by `CodeHighlighter` in the code font (`CodeFont`), with ligatures.
 struct MarkdownEditor: NSViewRepresentable {
     @Binding var text: String
     var placeholder = ""
     /// Drawn on an empty `# ` first line, like "Untitled".
     var titlePlaceholder: String?
+    /// Type sizes: `.compact` for work item notes, `.document` for project notes.
+    var scale: MarkdownScale = .compact
     var completer: ReferenceCompleter?
+    var images: NoteImages?
+    @AppStorage(SettingKey.codeFont) private var codeFont = ""
+    @AppStorage(SettingKey.codeLigatures) private var codeLigatures = true
     /// Called when the editor gains (true) or loses (false) the keyboard.
     var onFocusChange: (Bool) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    /// The type sizes with the code font from Settings.
+    private var effectiveScale: MarkdownScale {
+        var effective = scale
+        effective.codeFamily = codeFont
+        effective.ligatures = codeLigatures
+        return effective
+    }
 
     func makeNSView(context: Context) -> NSScrollView {
         // TextKit 1, for the layout manager delegate that hides Markdown characters.
@@ -48,10 +66,12 @@ struct MarkdownEditor: NSViewRepresentable {
         view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         view.placeholder = placeholder
         view.titlePlaceholder = titlePlaceholder
+        view.scale = effectiveScale
+        view.images = images
         // Links take their look from the styler: a plain link is underlined there, a reference is a chip.
         view.linkTextAttributes = [.cursor: NSCursor.pointingHand]
         view.string = text
-        view.typingAttributes = MarkdownStyler.baseAttributes
+        view.typingAttributes = MarkdownStyler.baseAttributes(effectiveScale)
 
         let scroll = NSScrollView()
         scroll.documentView = view
@@ -82,6 +102,14 @@ struct MarkdownEditor: NSViewRepresentable {
         guard let view = scroll.documentView as? MarkdownTextView else { return }
         view.placeholder = placeholder
         view.titlePlaceholder = titlePlaceholder
+        if view.images?.projectID != images?.projectID || (view.images == nil) != (images == nil) {
+            view.images = images
+            context.coordinator.restyle()
+        }
+        if view.scale != effectiveScale {
+            view.scale = effectiveScale
+            context.coordinator.restyle()
+        }
         if view.string != text {
             let selection = view.selectedRanges
             // New text from outside (another work item, an agent): the old undo steps no longer fit it.
@@ -257,14 +285,42 @@ struct MarkdownEditor: NSViewRepresentable {
         func restyle() {
             guard let view, let storage = view.textStorage else { return }
             activeRange = currentActiveRange(view)
-            MarkdownStyler.style(storage, active: activeRange)
+            let images = view.images
+            MarkdownStyler.style(storage, active: activeRange, scale: view.scale) { images?.image($0) != nil }
             if let layout = view.layoutManager {
                 let all = NSRange(location: 0, length: storage.length)
                 layout.invalidateGlyphs(forCharacterRange: all, changeInLength: 0, actualCharacterRange: nil)
                 layout.invalidateLayout(forCharacterRange: all, actualCharacterRange: nil)
             }
-            view.typingAttributes = MarkdownStyler.baseAttributes
+            view.typingAttributes = MarkdownStyler.baseAttributes(view.scale)
             view.needsDisplay = true
+        }
+
+        /// A picture line's last line fragment grows to hold the picture: under the Markdown while the
+        /// caret is on the line, in its place otherwise.
+        func layoutManager(
+            _ layoutManager: NSLayoutManager, shouldSetLineFragmentRect lineFragmentRect: UnsafeMutablePointer<NSRect>,
+            lineFragmentUsedRect: UnsafeMutablePointer<NSRect>, baselineOffset: UnsafeMutablePointer<CGFloat>,
+            in textContainer: NSTextContainer, forGlyphRange glyphRange: NSRange
+        ) -> Bool {
+            guard let storage = layoutManager.textStorage, let view, let images = view.images else { return false }
+            let characters = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+            guard characters.location < storage.length else { return false }
+            var run = NSRange()
+            guard let id = storage.attribute(.markdownImage, at: characters.location, effectiveRange: &run) as? String,
+                  NSMaxRange(characters) >= NSMaxRange(run), let image = images.image(id)
+            else { return false }
+            let size = NoteImages.displaySize(of: image, width: textContainer.size.width)
+            let gap = MarkdownTextView.pictureGap
+            let hidden = storage.attribute(.markdownHidden, at: NSMaxRange(run) - 1, effectiveRange: nil) != nil
+            if hidden {
+                lineFragmentRect.pointee.size.height = size.height + gap * 2
+                lineFragmentUsedRect.pointee.size = NSSize(width: size.width, height: size.height + gap * 2)
+            } else {
+                lineFragmentRect.pointee.size.height += size.height + gap * 2
+                lineFragmentUsedRect.pointee.size.height += size.height + gap * 2
+            }
+            return true
         }
 
         // Hides the Markdown characters marked by the styler, and draws a bullet or a box in place
@@ -306,6 +362,13 @@ final class MarkdownTextView: NSTextView {
     weak var coordinator: MarkdownEditor.Coordinator?
     var placeholder = "" { didSet { needsDisplay = true } }
     var titlePlaceholder: String? { didSet { needsDisplay = true } }
+    var scale = MarkdownScale.compact
+    /// Pictures of the note's project; `nil` where pictures can't go (work item notes).
+    var images: NoteImages? {
+        didSet { updateDragTypeRegistration() }
+    }
+    /// Space above and below a picture.
+    static let pictureGap: CGFloat = 6
     private(set) var isFocused = false
     /// The editor typed in last, for Format › Title and the others when the keyboard is elsewhere.
     private static weak var lastFocused: MarkdownTextView?
@@ -361,6 +424,266 @@ final class MarkdownTextView: NSTextView {
         if lines.count == 1 {
             setSelectedRange(NSRange(location: max(lines[0].location, selection.location + shift), length: selection.length))
         }
+    }
+
+    // MARK: Code blocks
+
+    /// The language of the code block holding `location`'s line (`""` without one), or `nil` when the
+    /// line isn't inside a block. A fence line itself isn't inside.
+    func codeBlockLanguage(at location: Int) -> String? {
+        let text = string as NSString
+        let target = text.paragraphRange(for: NSRange(location: min(location, text.length), length: 0)).location
+        var language: String?
+        var index = 0
+        while index < target {
+            let line = text.paragraphRange(for: NSRange(location: index, length: 0))
+            let raw = text.substring(with: line).trimmingCharacters(in: .whitespacesAndNewlines)
+            if raw.hasPrefix("```") {
+                if language != nil {
+                    language = nil
+                } else if !(raw.count > 6 && raw.hasSuffix("```")) {
+                    // ```code``` on one line is inline code, not a fence.
+                    language = String(raw.dropFirst(3)).trimmingCharacters(in: .whitespaces).lowercased()
+                }
+            }
+            index = NSMaxRange(line)
+        }
+        return language
+    }
+
+    /// The line holding `location`, without its line break.
+    private func lineContent(at location: Int) -> NSRange {
+        let text = string as NSString
+        var line = text.paragraphRange(for: NSRange(location: min(location, text.length), length: 0))
+        while line.length > 0, text.character(at: NSMaxRange(line) - 1) == 10 || text.character(at: NSMaxRange(line) - 1) == 13 {
+            line.length -= 1
+        }
+        return line
+    }
+
+    /// `///` typed on an empty line outside code becomes a fence that opens a block.
+    override func insertText(_ insertion: Any, replacementRange: NSRange) {
+        super.insertText(insertion, replacementRange: replacementRange)
+        let typed = (insertion as? String) ?? (insertion as? NSAttributedString)?.string
+        guard typed == "/" else { return }
+        let caret = selectedRange()
+        let line = lineContent(at: caret.location)
+        guard caret.length == 0, caret.location == NSMaxRange(line), (string as NSString).substring(with: line) == "///",
+              codeBlockLanguage(at: line.location) == nil
+        else { return }
+        super.insertText("```", replacementRange: line)
+    }
+
+    /// In a code block Return keeps the line's indent (one more after an opening bracket), and a line
+    /// of only `///` closes the block, unless it carries on a `///` doc comment from the line above.
+    override func insertNewline(_ sender: Any?) {
+        let selection = selectedRange()
+        guard selection.length == 0, let language = codeBlockLanguage(at: selection.location) else {
+            super.insertNewline(sender)
+            return
+        }
+        let text = string as NSString
+        let line = lineContent(at: selection.location)
+        let raw = text.substring(with: line)
+        if raw.trimmingCharacters(in: .whitespaces) == "///" {
+            var continuesDocComment = false
+            if line.location > 0 {
+                let above = text.substring(with: lineContent(at: line.location - 1)).trimmingCharacters(in: .whitespaces)
+                continuesDocComment = above.hasPrefix("///")
+            }
+            if !continuesDocComment {
+                insertText("```", replacementRange: line)
+                setSelectedRange(NSRange(location: line.location + 3, length: 0))
+                super.insertNewline(sender)
+                return
+            }
+        }
+        let beforeCaret = text.substring(with: NSRange(location: line.location, length: selection.location - line.location))
+        let indent = String(beforeCaret.prefix { $0 == " " || $0 == "\t" })
+        let trimmed = beforeCaret.trimmingCharacters(in: .whitespaces)
+        let opens = trimmed.last.map { "{[(".contains($0) } == true
+            || (["python", "py", "yaml", "yml"].contains(language) && trimmed.hasSuffix(":"))
+        let extra = opens ? String(repeating: " ", count: CodeHighlighter.indent(for: language)) : ""
+        super.insertNewline(sender)
+        if !(indent + extra).isEmpty { insertText(indent + extra, replacementRange: selectedRange()) }
+    }
+
+    /// Tab indents in a code block (every selected line, if several), with spaces.
+    override func insertTab(_ sender: Any?) {
+        guard let language = codeBlockLanguage(at: selectedRange().location) else {
+            super.insertTab(sender)
+            return
+        }
+        let unit = String(repeating: " ", count: CodeHighlighter.indent(for: language))
+        let selection = selectedRange()
+        let text = string as NSString
+        if selection.length == 0 || text.substring(with: selection).contains("\n") == false {
+            insertText(unit, replacementRange: selection)
+        } else {
+            shiftLines(in: selection, by: unit)
+        }
+    }
+
+    /// ⇧Tab takes one indent off the selected lines of a code block.
+    override func insertBacktab(_ sender: Any?) {
+        guard let language = codeBlockLanguage(at: selectedRange().location) else {
+            super.insertBacktab(sender)
+            return
+        }
+        shiftLines(in: selectedRange(), by: nil, width: CodeHighlighter.indent(for: language))
+    }
+
+    /// Adds `unit` before each line of `selection`, or with `nil` removes up to `width` leading spaces.
+    private func shiftLines(in selection: NSRange, by unit: String?, width: Int = 0) {
+        let text = string as NSString
+        let lines = text.paragraphRange(for: selection)
+        var starts: [Int] = []
+        text.enumerateSubstrings(in: lines, options: [.byParagraphs, .substringNotRequired]) { _, line, _, _ in starts.append(line.location) }
+        var shifted = 0
+        // Last line first, so earlier positions stay right.
+        for start in starts.reversed() {
+            if let unit {
+                insertText(unit, replacementRange: NSRange(location: start, length: 0))
+                shifted += (unit as NSString).length
+            } else {
+                var count = 0
+                while count < width, start + count < text.length, text.character(at: start + count) == 32 { count += 1 }
+                if count == 0, start < text.length, text.character(at: start) == 9 { count = 1 }
+                if count > 0 {
+                    insertText("", replacementRange: NSRange(location: start, length: count))
+                    shifted -= count
+                }
+            }
+        }
+        setSelectedRange(NSRange(location: lines.location, length: max(0, lines.length + shifted)))
+    }
+
+    /// Puts a fenced block of `code` on lines of its own in place of `range`. With no code the caret
+    /// waits inside the block; otherwise it goes to the line after.
+    func insertFencedBlock(_ code: String, language: String, replacing range: NSRange) {
+        let text = string as NSString
+        let lineStart = text.paragraphRange(for: NSRange(location: range.location, length: 0)).location
+        let before = range.location > lineStart ? "\n" : ""
+        let end = NSMaxRange(range)
+        let nextIsNewline = end < text.length && text.character(at: end) == 10
+        let body = code.trimmingCharacters(in: .newlines)
+        let opening = before + "```" + language + "\n"
+        insertText(opening + body + "\n```" + (nextIsNewline ? "" : "\n"), replacementRange: range)
+        if body.isEmpty {
+            setSelectedRange(NSRange(location: range.location + (opening as NSString).length, length: 0))
+        } else if nextIsNewline {
+            setSelectedRange(NSRange(location: selectedRange().location + 1, length: 0))
+        }
+    }
+
+    /// Format › Code Block: fences the selected lines (naming their language when it's clear), or
+    /// opens an empty block at the caret.
+    static func insertCodeBlock() {
+        guard let view = styleTarget else { return }
+        view.window?.makeFirstResponder(view)
+        let selection = view.selectedRange()
+        guard view.codeBlockLanguage(at: selection.location) == nil else { return }
+        if selection.length == 0 {
+            view.insertFencedBlock("", language: "", replacing: selection)
+        } else {
+            let text = view.string as NSString
+            let lines = view.lineContent(at: NSMaxRange(selection) - 1)
+            let range = NSUnionRange(view.lineContent(at: selection.location), lines)
+            let code = text.substring(with: range)
+            view.insertFencedBlock(code, language: CodeHighlighter.guess(code) ?? "", replacing: range)
+        }
+    }
+
+    /// Format › Paste as Code Block: the clipboard's text as a fenced block, with its language when
+    /// the copy says it (VS Code) or the code makes it clear.
+    static func pasteAsCodeBlock() {
+        guard let view = styleTarget, let code = NSPasteboard.general.string(forType: .string) else { return }
+        view.window?.makeFirstResponder(view)
+        if view.codeBlockLanguage(at: view.selectedRange().location) != nil {
+            view.insertText(code, replacementRange: view.selectedRange())
+            return
+        }
+        let language = editorLanguage(on: .general) ?? CodeHighlighter.guess(code) ?? ""
+        view.insertFencedBlock(code, language: language, replacing: view.selectedRange())
+    }
+
+    /// The language VS Code (and editors built on it, like Cursor) records with a copy.
+    static func editorLanguage(on pasteboard: NSPasteboard) -> String? {
+        guard let data = pasteboard.data(forType: NSPasteboard.PasteboardType("vscode-editor-data")),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let mode = object["mode"] as? String
+        else { return nil }
+        let names = ["typescriptreact": "tsx", "javascriptreact": "jsx", "shellscript": "bash", "plaintext": "", "markdown": "md"]
+        return names[mode] ?? mode
+    }
+
+    // MARK: Pasting and dropping
+
+    /// Pictures go in the note, and multi-line code copied from VS Code goes in as a code block.
+    override func paste(_ sender: Any?) {
+        let pasteboard = NSPasteboard.general
+        if images != nil, let pictures = NoteImages.pictures(on: pasteboard) {
+            insertPictures(pictures)
+            return
+        }
+        let selection = selectedRange()
+        if let code = pasteboard.string(forType: .string), code.contains("\n"), let language = Self.editorLanguage(on: pasteboard),
+           codeBlockLanguage(at: selection.location) == nil,
+           !(string as NSString).substring(with: lineContent(at: selection.location)).trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+            insertFencedBlock(code, language: language, replacing: selection)
+            return
+        }
+        super.paste(sender)
+    }
+
+    override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
+        let types = super.readablePasteboardTypes
+        guard images != nil else { return types }
+        return types + NoteImages.pasteboardTypes.filter { !types.contains($0) }
+    }
+
+    override func dragOperation(for dragInfo: NSDraggingInfo, type: NSPasteboard.PasteboardType) -> NSDragOperation {
+        if images != nil, NoteImages.mayHoldPictures(dragInfo.draggingPasteboard) { return .copy }
+        return super.dragOperation(for: dragInfo, type: type)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard images != nil, let pictures = NoteImages.pictures(on: sender.draggingPasteboard) else {
+            return super.performDragOperation(sender)
+        }
+        window?.makeFirstResponder(self)
+        let point = convert(sender.draggingLocation, from: nil)
+        setSelectedRange(NSRange(location: characterIndexForInsertion(at: point), length: 0))
+        insertPictures(pictures)
+        return true
+    }
+
+    /// Keeps the pictures and puts their Markdown on lines of their own at the caret, the caret on
+    /// the line after.
+    func insertPictures(_ pictures: [NoteImages.Picture]) {
+        guard let images else { return }
+        let ids = pictures.compactMap(images.add)
+        guard !ids.isEmpty else { return }
+        let text = string as NSString
+        let range = selectedRange()
+        let lineStart = text.paragraphRange(for: NSRange(location: range.location, length: 0)).location
+        let before = range.location > lineStart ? "\n" : ""
+        let end = NSMaxRange(range)
+        let nextIsNewline = end < text.length && text.character(at: end) == 10
+        insertText(before + ids.map(NoteImages.markdown).joined(separator: "\n") + (nextIsNewline ? "" : "\n"), replacementRange: range)
+        if nextIsNewline { setSelectedRange(NSRange(location: selectedRange().location + 1, length: 0)) }
+    }
+
+    /// On a picture's line the caret stays as tall as the text, not the picture under it.
+    override func drawInsertionPoint(in rect: NSRect, color: NSColor, turnedOn flag: Bool) {
+        var rect = rect
+        let line = lineContent(at: selectedRange().location)
+        if let storage = textStorage, line.length > 0,
+           storage.attribute(.markdownImage, at: line.location, effectiveRange: nil) != nil {
+            let font = storage.attribute(.font, at: line.location, effectiveRange: nil) as? NSFont ?? scale.bodyFont
+            rect.size.height = min(rect.height, ceil(font.ascender - font.descender + font.leading))
+        }
+        super.drawInsertionPoint(in: rect, color: color, turnedOn: flag)
     }
 
     // MARK: References
@@ -489,6 +812,8 @@ final class MarkdownTextView: NSTextView {
                 NSBezierPath(roundedRect: chip, xRadius: 5, yRadius: 5).fill()
             }
         }
+        drawNumberGuides(layout: layout, container: container, storage: storage)
+        drawPictures(in: rect)
         window?.invalidateCursorRects(for: self)
     }
 
@@ -529,7 +854,7 @@ final class MarkdownTextView: NSTextView {
         drawTitlePlaceholder()
         guard string.isEmpty, !placeholder.isEmpty else { return }
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: MarkdownStyler.bodyFont,
+            .font: scale.bodyFont,
             .foregroundColor: NSColor.tertiaryLabelColor,
         ]
         (placeholder as NSString).draw(at: NSPoint(x: textContainerInset.width, y: textContainerInset.height), withAttributes: attributes)
@@ -537,6 +862,86 @@ final class MarkdownTextView: NSTextView {
 }
 
 extension MarkdownTextView {
+    /// A faint line from each list number down to the next one at the same indent (1. to 2., 2. to 3.),
+    /// under the first digit. Text between them stays independent: the line pauses beside any line of
+    /// text that reaches under it and runs on through the empty space. Code blocks have no numbers marked.
+    fileprivate func drawNumberGuides(layout: NSLayoutManager, container: NSTextContainer, storage: NSTextStorage) {
+        // The last number seen at each indent (its first digit's left edge): its digit rect and line's end.
+        var last: [Int: (number: Int, digit: NSRect, lineEnd: Int)] = [:]
+        let text = storage.string as NSString
+        let origin = textContainerOrigin
+        let path = NSBezierPath()
+        storage.enumerateAttribute(.markdownNumber, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
+            guard let number = value as? Int else { return }
+            let glyph = layout.glyphRange(forCharacterRange: NSRange(location: range.location, length: 1), actualCharacterRange: nil)
+            let digit = layout.boundingRect(forGlyphRange: glyph, in: container).offsetBy(dx: origin.x, dy: origin.y)
+            let indent = Int(digit.minX.rounded())
+            // A shallower number ends the lists nested under it.
+            last = last.filter { $0.key <= indent }
+            if let previous = last[indent], previous.number + 1 == number {
+                let lineX = previous.digit.midX
+                // The lines between the two numbers that put text under the line are gaps in it.
+                var gaps: [ClosedRange<CGFloat>] = []
+                let between = NSRange(location: previous.lineEnd, length: max(0, text.paragraphRange(for: range).location - previous.lineEnd))
+                if between.length > 0 {
+                    let glyphs = layout.glyphRange(forCharacterRange: between, actualCharacterRange: nil)
+                    layout.enumerateLineFragments(forGlyphRange: glyphs) { _, used, _, _, _ in
+                        let used = used.offsetBy(dx: origin.x, dy: origin.y)
+                        if used.width > 1, used.minX <= lineX + 3, used.maxX >= lineX - 3 {
+                            gaps.append((used.minY - 3)...(used.maxY + 3))
+                        }
+                    }
+                }
+                var y = previous.digit.maxY + 3
+                let bottom = digit.minY - 3
+                for gap in gaps.sorted(by: { $0.lowerBound < $1.lowerBound }) where gap.upperBound > y {
+                    if gap.lowerBound - y > 2 {
+                        path.move(to: NSPoint(x: lineX, y: y))
+                        path.line(to: NSPoint(x: lineX, y: min(gap.lowerBound, bottom)))
+                    }
+                    y = max(y, gap.upperBound)
+                }
+                if bottom - y > 2 {
+                    path.move(to: NSPoint(x: lineX, y: y))
+                    path.line(to: NSPoint(x: lineX, y: bottom))
+                }
+            }
+            last[indent] = (number, digit, NSMaxRange(text.paragraphRange(for: range)))
+        }
+        guard !path.isEmpty else { return }
+        path.lineWidth = 1
+        path.lineCapStyle = .round
+        NSColor.tertiaryLabelColor.withAlphaComponent(0.45).setStroke()
+        path.stroke()
+    }
+
+    /// Each picture line's picture, at the foot of its line fragment (`layoutManager(_:shouldSetLineFragmentRect:…)`).
+    fileprivate func drawPictures(in dirty: NSRect) {
+        guard let images, let layout = layoutManager, let container = textContainer, let storage = textStorage else { return }
+        storage.enumerateAttribute(.markdownImage, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
+            guard let id = value as? String, range.length > 0, let image = images.image(id) else { return }
+            let glyph = layout.glyphIndexForCharacter(at: NSMaxRange(range) - 1)
+            let fragment = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+            let size = NoteImages.displaySize(of: image, width: container.size.width)
+            let frame = NSRect(
+                x: textContainerOrigin.x + fragment.minX,
+                y: textContainerOrigin.y + fragment.maxY - Self.pictureGap - size.height,
+                width: size.width, height: size.height
+            )
+            guard frame.intersects(dirty) else { return }
+            let shape = NSBezierPath(roundedRect: frame, xRadius: 8, yRadius: 8)
+            NSGraphicsContext.saveGraphicsState()
+            shape.addClip()
+            image.draw(in: frame, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high.rawValue])
+            NSGraphicsContext.restoreGraphicsState()
+            // A hairline edge, so a white screenshot doesn't melt into a white page.
+            let edge = NSBezierPath(roundedRect: frame.insetBy(dx: 0.5, dy: 0.5), xRadius: 7.5, yRadius: 7.5)
+            edge.lineWidth = 1
+            NSColor.separatorColor.setStroke()
+            edge.stroke()
+        }
+    }
+
     /// "Untitled" on a first line that is only `# `.
     fileprivate func drawTitlePlaceholder() {
         guard let titlePlaceholder, let layout = layoutManager, let container = textContainer else { return }
@@ -549,7 +954,7 @@ extension MarkdownTextView {
         let marker = layout.boundingRect(forGlyphRange: glyphs, in: container)
         let x = (isFocused && selectedRange().location <= first.length ? marker.maxX : 0) + textContainerOrigin.x
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: MarkdownStyler.headingFont(level: 1),
+            .font: scale.titleFont,
             .foregroundColor: NSColor.tertiaryLabelColor,
         ]
         (titlePlaceholder as NSString).draw(at: NSPoint(x: x, y: fragment.minY + textContainerOrigin.y), withAttributes: attributes)
@@ -565,15 +970,54 @@ extension NSAttributedString.Key {
     static let markdownCodeBlock = NSAttributedString.Key("OAMarkdownCodeBlock")
     /// The label of a reference to a work item or module, drawn on a chip.
     static let markdownReference = NSAttributedString.Key("OAMarkdownReference")
+    /// A picture line: the id of the picture drawn under (or in place of) its Markdown.
+    static let markdownImage = NSAttributedString.Key("OAMarkdownImage")
+    /// A numbered list item's number (on its digits), for the faint line that joins it to the next one.
+    static let markdownNumber = NSAttributedString.Key("OAMarkdownNumber")
+}
+
+/// The editor's type sizes. A `# ` first line is the title (a project note's name).
+struct MarkdownScale: Equatable {
+    var body: CGFloat
+    var code: CGFloat
+    var title: CGFloat
+    /// `#` to `######`.
+    var headings: [CGFloat]
+    /// Settings › Appearance › Code font (`SettingKey.codeFont`) and ligatures.
+    var codeFamily = ""
+    var ligatures = true
+
+    /// Work item notes: room is short in the task panel and sheet.
+    static let compact = MarkdownScale(body: NSFont.systemFontSize + 1, code: NSFont.systemFontSize, title: 22, headings: [22, 18, 16, 15, 14, 14])
+    /// Project notes: a page of their own, read like a document.
+    static let document = MarkdownScale(body: 17, code: 15, title: 34, headings: [30, 24, 20, 18, 17, 17])
+
+    /// Every size times `factor`, for zooming project notes.
+    func zoomed(_ factor: CGFloat) -> MarkdownScale {
+        func sized(_ size: CGFloat) -> CGFloat { (size * factor).rounded() }
+        var zoomed = self
+        zoomed.body = sized(body)
+        zoomed.code = sized(code)
+        zoomed.title = sized(title)
+        zoomed.headings = headings.map(sized)
+        return zoomed
+    }
+
+    var bodyFont: NSFont { NSFont.systemFont(ofSize: body) }
+    var codeFont: NSFont { CodeFont.font(codeFamily, size: code, ligatures: ligatures) }
+    /// The `.ligature` value for code: 1 lets the font join `=>` and the like, 0 keeps them apart.
+    var codeLigature: Int { ligatures ? 1 : 0 }
+    var titleFont: NSFont { NSFont.systemFont(ofSize: title, weight: title > headings[0] ? .bold : .semibold) }
+    func headingFont(level: Int) -> NSFont {
+        NSFont.systemFont(ofSize: headings[min(max(level, 1), 6) - 1], weight: .semibold)
+    }
 }
 
 /// Sets the attributes Live Preview needs: styles everywhere, and hidden characters and symbols on
 /// lines outside `active`.
 enum MarkdownStyler {
-    static let bodyFont = NSFont.systemFont(ofSize: NSFont.systemFontSize + 1)
-    static let codeFont = NSFont.monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
-    static var baseAttributes: [NSAttributedString.Key: Any] {
-        [.font: bodyFont, .foregroundColor: NSColor.labelColor]
+    static func baseAttributes(_ scale: MarkdownScale) -> [NSAttributedString.Key: Any] {
+        [.font: scale.bodyFont, .foregroundColor: NSColor.labelColor]
     }
 
     private static func regex(_ pattern: String) -> NSRegularExpression {
@@ -584,7 +1028,7 @@ enum MarkdownStyler {
     private static let heading = regex(#"^(#{1,6})\s+"#)
     private static let check = regex(#"^(\s*)([-*+])\s+\[([ xX])\]\s+"#)
     private static let bullet = regex(#"^(\s*)([-*+])\s+"#)
-    private static let numbered = regex(#"^(\s*)\d+[.)]\s+"#)
+    private static let numbered = regex(#"^(\s*)(\d+)[.)]\s+"#)
     private static let quote = regex(#"^>\s?"#)
     private static let rule = regex(#"^\s*(-{3,}|\*{3,}|_{3,})\s*$"#)
     private static let code = regex(#"`([^`\n]+)`"#)
@@ -595,22 +1039,30 @@ enum MarkdownStyler {
     private static let strike = regex(#"~~(?=\S)(.+?)(?<=\S)~~"#)
     private static let link = regex(#"\[([^\]\n]+)\]\(([^)\s]+)\)"#)
 
-    static func style(_ storage: NSTextStorage, active: NSRange?) {
+    /// `hasImage` says whether a picture id can be shown; a picture line without one stays text.
+    static func style(
+        _ storage: NSTextStorage, active: NSRange?, scale: MarkdownScale = .compact, hasImage: @escaping (String) -> Bool = { _ in false }
+    ) {
+        let codeFont = scale.codeFont
+        let ligature = scale.codeLigature
         let text = storage.string as NSString
         let all = NSRange(location: 0, length: text.length)
         storage.beginEditing()
-        storage.setAttributes(baseAttributes, range: all)
+        storage.setAttributes(baseAttributes(scale), range: all)
         var inFence = false
         var language = ""
         var block = 0
-        text.enumerateSubstrings(in: all, options: [.byParagraphs, .substringNotRequired]) { _, line, _, _ in
+        // Each block's code (between its fences) and language, colored once the lines are styled.
+        var codeStart = 0
+        var blocks: [(range: NSRange, language: String)] = []
+        text.enumerateSubstrings(in: all, options: [.byParagraphs, .substringNotRequired]) { _, line, enclosing, _ in
             let isActive = active.map { NSIntersectionRange($0, line).length > 0 || ($0.length == 0 && $0.location == line.location) } ?? false
             let raw = text.substring(with: line)
             let local = NSRange(location: 0, length: (raw as NSString).length)
             func absolute(_ range: NSRange) -> NSRange { NSRange(location: line.location + range.location, length: range.length) }
             // ```code``` on one line is inline code, not a fence.
             if !inFence, let match = oneLineFence.firstMatch(in: raw, range: local) {
-                storage.addAttributes([.font: codeFont, .backgroundColor: codeBackground], range: absolute(match.range(at: 2)))
+                storage.addAttributes([.font: codeFont, .ligature: ligature, .backgroundColor: codeBackground], range: absolute(match.range(at: 2)))
                 for marker in [match.range(at: 1), match.range(at: 3)] {
                     storage.addAttributes([.font: codeFont, .foregroundColor: NSColor.secondaryLabelColor], range: absolute(marker))
                     if !isActive { storage.addAttribute(.markdownHidden, value: true, range: absolute(marker)) }
@@ -624,6 +1076,9 @@ enum MarkdownStyler {
                     block += 1
                     language = (raw as NSString).substring(from: NSMaxRange(match.range(at: 1)))
                         .trimmingCharacters(in: .whitespaces).lowercased()
+                    codeStart = NSMaxRange(enclosing)
+                } else {
+                    blocks.append((NSRange(location: codeStart, length: max(0, line.location - codeStart)), language))
                 }
                 inFence.toggle()
                 storage.addAttributes([
@@ -640,13 +1095,31 @@ enum MarkdownStyler {
                 return
             }
             if inFence {
-                storage.addAttributes([.font: codeFont, .paragraphStyle: codeParagraph, .markdownCodeBlock: block], range: line)
-                for (range, color) in SyntaxHighlighter.colors(for: raw, language: language) {
-                    storage.addAttribute(.foregroundColor, value: color, range: absolute(range))
-                }
+                storage.addAttributes([.font: codeFont, .ligature: ligature, .paragraphStyle: codeParagraph, .markdownCodeBlock: block], range: line)
                 return
             }
-            styleLine(storage, raw: raw, line: line, isActive: isActive)
+            // A picture: its Markdown shows only with the caret on the line; the picture shows always.
+            if let match = NoteImages.line.firstMatch(in: raw, range: local) {
+                let id = (raw as NSString).substring(with: match.range(at: 1))
+                if hasImage(id) {
+                    storage.addAttributes([.markdownImage: id, .foregroundColor: NSColor.secondaryLabelColor], range: line)
+                    if !isActive {
+                        // All but the first character take no room; that one stays as a clear glyph,
+                        // since a line with no glyphs at all is laid out inside the line before it.
+                        storage.addAttribute(.foregroundColor, value: NSColor.clear, range: NSRange(location: line.location, length: 1))
+                        storage.addAttribute(.markdownHidden, value: true, range: NSRange(location: line.location + 1, length: line.length - 1))
+                    }
+                    return
+                }
+            }
+            styleLine(storage, raw: raw, line: line, isActive: isActive, scale: scale)
+        }
+        if inFence { blocks.append((NSRange(location: codeStart, length: max(0, text.length - codeStart)), language)) }
+        for (range, language) in blocks where range.length > 0 {
+            for token in CodeHighlighter.tokens(in: text.substring(with: range), language: language) {
+                let colored = NSRange(location: range.location + token.range.location, length: token.range.length)
+                storage.addAttribute(.foregroundColor, value: token.kind.color, range: colored)
+            }
         }
         storage.endEditing()
     }
@@ -682,12 +1155,8 @@ enum MarkdownStyler {
         return style
     }()
 
-    static func headingFont(level: Int) -> NSFont {
-        let size: CGFloat = [22, 18, 16, 15, 14, 14][min(max(level, 1), 6) - 1]
-        return NSFont.systemFont(ofSize: size, weight: .semibold)
-    }
-
-    private static func styleLine(_ storage: NSTextStorage, raw: String, line: NSRange, isActive: Bool) {
+    private static func styleLine(_ storage: NSTextStorage, raw: String, line: NSRange, isActive: Bool, scale: MarkdownScale) {
+        let codeFont = scale.codeFont
         let local = NSRange(location: 0, length: (raw as NSString).length)
         func absolute(_ range: NSRange) -> NSRange { NSRange(location: line.location + range.location, length: range.length) }
         func hide(_ range: NSRange) {
@@ -700,7 +1169,8 @@ enum MarkdownStyler {
 
         if let match = heading.firstMatch(in: raw, range: local) {
             let level = match.range(at: 1).length
-            storage.addAttribute(.font, value: headingFont(level: level), range: line)
+            let font = level == 1 && line.location == 0 ? scale.titleFont : scale.headingFont(level: level)
+            storage.addAttribute(.font, value: font, range: line)
             dim(match.range)
             hide(match.range)
             contentStart = match.range.length
@@ -732,6 +1202,10 @@ enum MarkdownStyler {
             contentStart = match.range.length
         } else if let match = numbered.firstMatch(in: raw, range: local) {
             storage.addAttribute(.foregroundColor, value: NSColor.secondaryLabelColor, range: absolute(match.range))
+            let digits = match.range(at: 2)
+            if let number = Int((raw as NSString).substring(with: digits)) {
+                storage.addAttribute(.markdownNumber, value: number, range: absolute(digits))
+            }
             contentStart = match.range.length
         } else if let match = quote.firstMatch(in: raw, range: local) {
             dim(match.range)
@@ -758,7 +1232,7 @@ enum MarkdownStyler {
         var codeRanges: [NSRange] = []
         for match in code.matches(in: raw, range: content) {
             codeRanges.append(match.range)
-            storage.addAttributes([.font: codeFont, .backgroundColor: codeBackground], range: absolute(match.range(at: 1)))
+            storage.addAttributes([.font: codeFont, .ligature: scale.codeLigature, .backgroundColor: codeBackground], range: absolute(match.range(at: 1)))
             let open = NSRange(location: match.range.location, length: 1)
             let close = NSRange(location: NSMaxRange(match.range) - 1, length: 1)
             for marker in [open, close] {
@@ -780,7 +1254,7 @@ enum MarkdownStyler {
         }
         func addTrait(_ trait: NSFontTraitMask, to range: NSRange) {
             storage.enumerateAttribute(.font, in: absolute(range)) { value, subrange, _ in
-                let font = value as? NSFont ?? bodyFont
+                let font = value as? NSFont ?? scale.bodyFont
                 storage.addAttribute(.font, value: NSFontManager.shared.convert(font, toHaveTrait: trait), range: subrange)
             }
         }
@@ -826,97 +1300,5 @@ enum MarkdownStyler {
                 hide(marker)
             }
         }
-    }
-}
-
-/// Colors code by language, a line at a time: keywords, strings, numbers, comments, and the keys and
-/// tags of YAML, JSON, HTML, and CSS. Enough to read code in a note; not a parser.
-enum SyntaxHighlighter {
-    private struct Language {
-        var keywords: Set<String> = []
-        var caseInsensitive = false
-        var lineComments: [String] = []
-        var keys: NSRegularExpression?
-        var tags = false
-    }
-
-    private static func regex(_ pattern: String) -> NSRegularExpression {
-        try! NSRegularExpression(pattern: pattern)
-    }
-
-    private static let cLike = ["//"]
-    private static let languages: [String: Language] = {
-        func words(_ list: String) -> Set<String> { Set(list.split(separator: " ").map(String.init)) }
-        let swift = Language(keywords: words("let var func if else guard return struct class enum protocol extension import for in while repeat switch case default break continue true false nil self Self init deinit throw throws rethrows try catch async await static private public internal fileprivate open some any where as is inout mutating final override lazy weak defer do"), lineComments: cLike)
-        let script = Language(keywords: words("const let var function return if else for of in while do switch case default break continue new class extends import from export as async await try catch finally throw true false null undefined this typeof instanceof interface type enum implements readonly public private protected static yield delete void"), lineComments: cLike)
-        let python = Language(keywords: words("def class return if elif else for while in import from as with try except finally raise True False None and or not is lambda yield pass break continue async await global nonlocal assert del self"), lineComments: ["#"])
-        let go = Language(keywords: words("func package import var const type struct interface map chan go defer return if else for range switch case default break continue fallthrough select nil true false"), lineComments: cLike)
-        let rust = Language(keywords: words("fn let mut pub struct enum impl trait use mod match if else for while loop return true false self Self as ref where async await crate super const static move dyn unsafe type in break continue"), lineComments: cLike)
-        let jvm = Language(keywords: words("public private protected class interface extends implements static final abstract void int long double float boolean char byte short new return if else for while do switch case default break continue try catch finally throw throws import package true false null this super fun val var object when is in out data sealed override open companion suspend"), lineComments: cLike)
-        let c = Language(keywords: words("int long short char float double void unsigned signed const static struct union enum typedef return if else for while do switch case default break continue sizeof include define class public private protected virtual template typename namespace using new delete true false nullptr auto"), lineComments: cLike)
-        let ruby = Language(keywords: words("def end class module if elsif else unless do while until for in return require require_relative true false nil self yield begin rescue ensure then case when attr_accessor"), lineComments: ["#"])
-        let shell = Language(keywords: words("if then else elif fi for do done while until case esac function return export local in echo cd exit source set unset readonly"), lineComments: ["#"])
-        let sql = Language(keywords: words("select from where insert into update set delete create table alter drop join left right inner outer full on as and or not null is in order by group having limit offset values primary key foreign references distinct union all case when then else end count sum avg min max"), caseInsensitive: true, lineComments: ["--"])
-        let yaml = Language(keywords: words("true false null yes no on off"), lineComments: ["#"], keys: regex(#"^\s*-?\s*([\w.-]+)\s*:"#))
-        let json = Language(keywords: words("true false null"), keys: regex(#"("[^"\n]*")\s*:"#))
-        let css = Language(lineComments: [], keys: regex(#"([\w-]+)\s*:"#))
-        let html = Language(tags: true)
-        return [
-            "swift": swift, "js": script, "javascript": script, "ts": script, "typescript": script, "jsx": script, "tsx": script,
-            "python": python, "py": python, "go": go, "golang": go, "rust": rust, "rs": rust,
-            "java": jvm, "kotlin": jvm, "kt": jvm, "scala": jvm, "c": c, "cpp": c, "c++": c, "h": c, "objc": c, "cs": jvm, "csharp": jvm,
-            "ruby": ruby, "rb": ruby, "sh": shell, "bash": shell, "zsh": shell, "shell": shell, "console": shell,
-            "sql": sql, "yaml": yaml, "yml": yaml, "json": json, "css": css, "scss": css,
-            "html": html, "xml": html, "svg": html, "vue": html,
-        ]
-    }()
-
-    private static let string = regex(#""(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`[^`\n]*`"#)
-    private static let number = regex(#"\b\d+(?:\.\d+)?\b"#)
-    private static let word = regex(#"\b[A-Za-z_][A-Za-z0-9_]*\b"#)
-    private static let tag = regex(#"</?([\w:-]+)|/?>"#)
-    private static let attribute = regex(#"\s([\w:-]+)="#)
-    private static let htmlComment = regex(#"<!--.*?(-->|$)"#)
-
-    static func colors(for line: String, language name: String) -> [(NSRange, NSColor)] {
-        let language = languages[name] ?? Language(lineComments: ["//", "#"])
-        let text = line as NSString
-        let all = NSRange(location: 0, length: text.length)
-        var colors: [(NSRange, NSColor)] = []
-
-        for match in number.matches(in: line, range: all) { colors.append((match.range, .systemPurple)) }
-        for match in word.matches(in: line, range: all) {
-            let token = text.substring(with: match.range)
-            if language.keywords.contains(language.caseInsensitive ? token.lowercased() : token) {
-                colors.append((match.range, .systemPink))
-            } else if token.first?.isUppercase == true, !language.caseInsensitive, !language.tags {
-                colors.append((match.range, .systemTeal))
-            }
-        }
-        if language.tags {
-            for match in tag.matches(in: line, range: all) { colors.append((match.range, .systemBlue)) }
-            for match in attribute.matches(in: line, range: all) { colors.append((match.range(at: 1), .systemOrange)) }
-        }
-        if let keys = language.keys {
-            for match in keys.matches(in: line, range: all) { colors.append((match.range(at: 1), .systemTeal)) }
-        }
-        let strings = string.matches(in: line, range: all).map(\.range)
-        for range in strings { colors.append((range, .systemRed)) }
-
-        // Comments last: they win over anything inside them, but a marker inside a string isn't one.
-        for marker in language.lineComments {
-            var search = NSRange(location: 0, length: text.length)
-            while case let found = text.range(of: marker, range: search), found.location != NSNotFound {
-                if !strings.contains(where: { NSLocationInRange(found.location, $0) }) {
-                    colors.append((NSRange(location: found.location, length: text.length - found.location), .secondaryLabelColor))
-                    break
-                }
-                search = NSRange(location: NSMaxRange(found), length: text.length - NSMaxRange(found))
-            }
-        }
-        if language.tags {
-            for match in htmlComment.matches(in: line, range: all) { colors.append((match.range, .secondaryLabelColor)) }
-        }
-        return colors
     }
 }

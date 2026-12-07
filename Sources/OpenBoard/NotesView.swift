@@ -25,7 +25,7 @@ private struct NotesList: View {
             ContentUnavailableView {
                 Label("No Notes Yet", systemImage: "note.text")
             } description: {
-                Text("Write plans, meeting notes, and ideas. The first heading is the note’s title. Type # to link a work item and / to link a module.")
+                Text("Write plans, meeting notes, and ideas. The first heading is the note’s title. Type # to link a work item, / to link a module, and /// to start a code block. Paste pictures straight in.")
             } actions: {
                 Button("New Note") { model.createNote(in: project) }
                     .glassButton(prominent: true)
@@ -75,7 +75,7 @@ private struct NoteCard: View {
         if let title = lines.firstIndex(where: { $0.hasPrefix("# ") || $0 == "#" }) { lines.remove(at: title) }
         let text = lines
             .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty && !$0.hasPrefix("```") }
+            .filter { !$0.isEmpty && !$0.hasPrefix("```") && !$0.hasPrefix("![](\(NoteImages.address)") }
             .joined(separator: " ")
         return text
             .replacingOccurrences(of: #"\[([^\]\n]+)\]\([^)\s]+\)"#, with: "$1", options: .regularExpression)
@@ -105,6 +105,7 @@ private struct NoteEditor: View {
     @ViewState private var draft: String
     @ViewState private var pendingSave: Task<Void, Never>?
     @ViewState private var completer = ReferenceCompleter()
+    @AppStorage(SettingKey.noteZoom) private var zoom = 1.0
     /// Short, so the sidebar's title follows the `# ` line while you type it.
     private static let typingPause = Duration.milliseconds(600)
 
@@ -116,11 +117,15 @@ private struct NoteEditor: View {
 
     var body: some View {
         ScrollView {
-            MarkdownEditor(text: $draft, titlePlaceholder: "Untitled", completer: completer) { isFocused in
+            MarkdownEditor(
+                text: $draft, titlePlaceholder: "Untitled", scale: .document.zoomed(zoom), completer: completer,
+                images: model.noteImages(forProject: note.projectId)
+            ) { isFocused in
                 if !isFocused { save() }
             }
             .overlay(alignment: .topLeading) { ReferencePopup(completer: completer) }
-            .frame(maxWidth: 760, alignment: .topLeading)
+            // Wider as the text grows, so a zoomed line holds about as many words.
+            .frame(maxWidth: 760 * zoom, alignment: .topLeading)
             .padding(.horizontal, 48)
             .padding(.top, 32)
             // Room under the last line for the `#` and `/` list.
@@ -191,11 +196,13 @@ struct NoteActions: View {
             if let note = model.selectedNote {
                 Menu {
                     TextStyleItems(showsShortcuts: false)
+                    Divider()
+                    CodeBlockItems(showsShortcuts: false)
                 } label: {
                     Label("Text Style", systemImage: "textformat.size")
                 }
                 .glassMenu()
-                .help("Title, heading, subheading, or body text for the line being edited")
+                .help("Title, heading, subheading, body text, or a code block for the line being edited")
                 Button {
                     model.notePendingDeletion = note
                 } label: {
@@ -228,6 +235,24 @@ struct TextStyleItems: View {
             } else {
                 Button(style.title) { MarkdownTextView.applyHeading(style.level) }
             }
+        }
+    }
+}
+
+/// Code Block and Paste as Code Block, for the Format menu and the note header's menu.
+struct CodeBlockItems: View {
+    /// The menu bar's Format menu owns the shortcuts; the header's menu only lists the items.
+    var showsShortcuts = true
+
+    var body: some View {
+        if showsShortcuts {
+            Button("Code Block") { MarkdownTextView.insertCodeBlock() }
+                .keyboardShortcut("c", modifiers: [.command, .option])
+            Button("Paste as Code Block") { MarkdownTextView.pasteAsCodeBlock() }
+                .keyboardShortcut("v", modifiers: [.command, .option])
+        } else {
+            Button("Code Block") { MarkdownTextView.insertCodeBlock() }
+            Button("Paste as Code Block") { MarkdownTextView.pasteAsCodeBlock() }
         }
     }
 }

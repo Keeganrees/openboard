@@ -84,6 +84,15 @@ enum SeedData {
             - \(redirectLink) breaks every page on HTTPS.
             - Images are still too heavy on mobile.
 
+            ## Steps
+
+            1. Freeze the copy.
+
+            Hand the final text to the designers by Friday, so nothing changes under them.
+
+            2. Point the domain at the new host.
+            3. Announce it.
+
             ### Later
 
             Move the blog after launch.

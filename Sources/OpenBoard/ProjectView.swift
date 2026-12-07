@@ -113,7 +113,7 @@ private struct TabActions: View {
     }
 }
 
-/// The work items as a board or a list; their controls sit in the project header (`TabActions`).
+/// The work items as a board, a list, or a Gantt chart; their controls sit in the project header (`TabActions`).
 struct WorkItemsView: View {
     @Bindable var model: AppModel
     @AppStorage(SettingKey.workLayout) private var layout: WorkLayout = .kanban
@@ -122,6 +122,7 @@ struct WorkItemsView: View {
         switch layout {
         case .kanban: BoardView(model: model)
         case .list: ListLayoutView(model: model)
+        case .gantt: GanttView(model: model)
         }
     }
 }

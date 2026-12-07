@@ -122,8 +122,44 @@ private struct AppearanceSettings: View {
             }
             .pickerStyle(.segmented)
             PageFrameSection()
+            CodeFontSection()
         }
         .formStyle(.grouped)
+    }
+}
+
+/// The font of code blocks in notes, and whether it joins `=>` and the like into ligatures.
+private struct CodeFontSection: View {
+    @AppStorage(SettingKey.codeFont) private var codeFont = ""
+    @AppStorage(SettingKey.codeLigatures) private var ligatures = true
+    @ViewState private var families: [String] = []
+
+    var body: some View {
+        Section {
+            Picker("Font", selection: $codeFont) {
+                Text("Automatic (\(CodeFont.automatic ?? "SF Mono"))").tag("")
+                Text("SF Mono").tag(CodeFont.systemMono)
+                if !families.isEmpty { Divider() }
+                ForEach(families, id: \.self) { Text($0).tag($0) }
+                // A font that was set and is no longer installed still shows by name.
+                if !codeFont.isEmpty, codeFont != CodeFont.systemMono, !families.contains(codeFont) {
+                    Text(codeFont).tag(codeFont)
+                }
+            }
+            Toggle("Ligatures", isOn: $ligatures)
+            Text(verbatim: "const add = (a, b) => a + b; // != === <= -> ::")
+                .font(Font(CodeFont.font(codeFont, size: 13, ligatures: ligatures)))
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+        } header: {
+            Text("Code in Notes")
+        } footer: {
+            Text("Automatic uses the first programming font with ligatures you have installed, like Fira Code or JetBrains Mono, and SF Mono otherwise.")
+                .foregroundStyle(.secondary)
+        }
+        .onAppear {
+            if families.isEmpty { families = CodeFont.installedFamilies.filter { $0 != "SF Mono" } }
+        }
     }
 }
 

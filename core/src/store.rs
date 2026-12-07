@@ -6,9 +6,9 @@ use rusqlite::Connection;
 use crate::db;
 use crate::error::CoreError;
 use crate::model::{
-    Cycle, Design, Lane, Module, NewProject, Note, PROJECT_COLORS, Pin, PinKind, Priority, Project, TaskChange,
-    TaskItem, TaskKind, TaskLabel, TaskStatus, normalized_key, normalized_theme_colors, note_title, required_text,
-    suggested_key, validate_cycle_dates, validate_date,
+    Cycle, Design, Lane, Module, NewProject, Note, NoteImage, PROJECT_COLORS, Pin, PinKind, Priority, Project,
+    TaskChange, TaskItem, TaskKind, TaskLabel, TaskStatus, normalized_key, normalized_theme_colors, note_title,
+    required_text, suggested_key, validate_cycle_dates, validate_date, validate_note_image,
 };
 use crate::search::{self, SearchResults};
 use crate::transfer::{self, ImportMode, ImportSummary};
@@ -569,6 +569,30 @@ impl ProjectStore {
             return Err(CoreError::not_found(&id));
         }
         Ok(())
+    }
+
+    /// Keeps a picture pasted into one of the project's notes and gives it back with its id; the
+    /// note points at it with `![](openboard://image/<id>)`.
+    pub fn add_note_image(&self, project_id: String, mime: String, data: Vec<u8>) -> Result<NoteImage, CoreError> {
+        validate_note_image(&mime, &data)?;
+        let connection = self.connection();
+        if !db::project_exists(&connection, &project_id)? {
+            return Err(CoreError::not_found(&project_id));
+        }
+        let image = NoteImage { id: db::new_id(), project_id, mime, data, created_at: db::now_millis() };
+        db::upsert_note_image(&connection, &image)?;
+        Ok(image)
+    }
+
+    pub fn note_image(&self, id: String) -> Result<NoteImage, CoreError> {
+        db::note_image(&self.connection(), &id)
+    }
+
+    /// Deletes pictures no note points at any more and says how many went. The app runs it at launch,
+    /// when no undo step can bring back a picture's line.
+    pub fn prune_note_images(&self) -> Result<u32, CoreError> {
+        let deleted = db::prune_note_images(&self.connection())?;
+        Ok(u32::try_from(deleted).unwrap_or(u32::MAX))
     }
 
     /// The project's designs, in sidebar order.
@@ -1636,6 +1660,29 @@ mod tests {
         assert!(store.create_note("missing".into(), String::new()).is_err());
         store.delete_project(website.id.clone()).unwrap();
         assert!(store.notes(website.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn note_pictures_are_checked_kept_and_pruned_once_no_note_shows_them() {
+        let store = store();
+        let website = store.create_project("Website".into()).unwrap();
+        let png = vec![0x89, b'P', b'N', b'G', 1, 2, 3];
+        assert!(store.add_note_image(website.id.clone(), "image/tiff".into(), png.clone()).is_err());
+        assert!(store.add_note_image(website.id.clone(), "image/png".into(), vec![]).is_err());
+        assert!(store.add_note_image("missing".into(), "image/png".into(), png.clone()).is_err());
+        let too_big = vec![0; crate::model::NOTE_IMAGE_LIMIT + 1];
+        assert!(store.add_note_image(website.id.clone(), "image/png".into(), too_big).is_err());
+
+        let shown = store.add_note_image(website.id.clone(), "image/png".into(), png.clone()).unwrap();
+        let dropped = store.add_note_image(website.id.clone(), "image/jpeg".into(), vec![0xFF, 0xD8]).unwrap();
+        assert_eq!(store.note_image(shown.id.clone()).unwrap().data, png);
+        store.create_note(website.id.clone(), format!("# Shots\n\n![](openboard://image/{})", shown.id)).unwrap();
+
+        assert_eq!(store.prune_note_images().unwrap(), 1);
+        assert!(store.note_image(dropped.id).is_err());
+        assert!(store.note_image(shown.id.clone()).is_ok());
+        store.delete_project(website.id).unwrap();
+        assert!(store.note_image(shown.id).is_err());
     }
 
     #[test]

@@ -12,6 +12,29 @@ extension AppModel {
         return notes(forProject: project.id).first { $0.id == selectedNoteID }
     }
 
+    /// The sizes View › Zoom In and Zoom Out step through on project notes.
+    static let noteZoomSteps: [Double] = [0.75, 0.85, 1, 1.15, 1.3, 1.5, 1.75, 2]
+
+    /// Project notes' text size, 1 for actual size (the editor reads it with `@AppStorage`).
+    var noteZoom: Double {
+        get { defaults.double(forKey: SettingKey.noteZoom) }
+        set { defaults.set(newValue, forKey: SettingKey.noteZoom) }
+    }
+
+    /// The next zoom step up (`1`) or down (`-1`), `nil` at the end; `0` is actual size.
+    func noteZoomStep(_ direction: Int) -> Double? {
+        let zoom = noteZoom
+        switch direction {
+        case 0: return zoom == 1 ? nil : 1
+        case 1...: return Self.noteZoomSteps.first { $0 > zoom + 0.001 }
+        default: return Self.noteZoomSteps.last { $0 < zoom - 0.001 }
+        }
+    }
+
+    func zoomNotes(_ direction: Int) {
+        if let step = noteZoomStep(direction) { noteZoom = step }
+    }
+
     /// Notes of every active project. Runs after every reload, like the pins.
     func reloadNotes() {
         var loaded: [String: [Note]] = [:]

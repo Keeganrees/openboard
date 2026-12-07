@@ -8,7 +8,9 @@ struct DesignMenuCommands: View {
     let model: AppModel?
 
     /// The open design's editor, while its canvas is on screen and no text is being typed on it.
-    private var editor: DesignEditor? {
+    private var editor: DesignEditor? { Self.openEditor(model) }
+
+    static func openEditor(_ model: AppModel?) -> DesignEditor? {
         guard let model, model.projectTab == .designs, model.selectedDesign != nil,
               let editor = DesignCanvasView.current?.editor, editor.editingTextID == nil else { return nil }
         return editor
@@ -89,15 +91,6 @@ struct DesignMenuCommands: View {
         Button(editor?.showsGrid == true ? "Hide Grid" : "Show Grid") { editor?.showsGrid.toggle() }
             .keyboardShortcut("'")
             .disabled(editor == nil)
-        Button("Zoom In") { editor?.zoomIn() }
-            .keyboardShortcut("=")
-            .disabled(editor == nil)
-        Button("Zoom Out") { editor?.zoomOut() }
-            .keyboardShortcut("-")
-            .disabled(editor == nil)
-        Button("Actual Size") { editor?.resetZoom() }
-            .keyboardShortcut("0", modifiers: [.command, .shift])
-            .disabled(editor == nil)
         Button("Zoom to Fit") { editor?.zoomToFit() }
             .keyboardShortcut("1", modifiers: [.command, .shift])
             .disabled(editor == nil)
@@ -137,5 +130,26 @@ struct DesignMenuCommands: View {
         } else {
             Button(alignment.title) { focused?.align(alignment) }
         }
+    }
+}
+
+/// View › Zoom In, Zoom Out, and Actual Size: the open design's canvas, or the open note's text.
+/// One set for both, since a disabled menu item still takes its shortcut from a later one.
+struct ZoomCommands: View {
+    let model: AppModel?
+
+    var body: some View {
+        let design = DesignMenuCommands.openEditor(model)
+        let note = design == nil && model?.projectTab == .notes && model?.selectedNote != nil ? model : nil
+
+        Button("Zoom In") { if let design { design.zoomIn() } else { note?.zoomNotes(1) } }
+            .keyboardShortcut("=")
+            .disabled(design == nil && note?.noteZoomStep(1) == nil)
+        Button("Zoom Out") { if let design { design.zoomOut() } else { note?.zoomNotes(-1) } }
+            .keyboardShortcut("-")
+            .disabled(design == nil && note?.noteZoomStep(-1) == nil)
+        Button("Actual Size") { if let design { design.resetZoom() } else { note?.zoomNotes(0) } }
+            .keyboardShortcut("0", modifiers: [.command, .shift])
+            .disabled(design == nil && note?.noteZoomStep(0) == nil)
     }
 }
