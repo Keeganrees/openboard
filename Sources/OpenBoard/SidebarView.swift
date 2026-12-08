@@ -177,7 +177,12 @@ private struct SpacePage: View {
                         ThemeEditor(model: model, project: project)
                     }
 
-                ForEach(ProjectTab.allCases) { tab in
+                SidebarRow(title: ProjectTab.overview.title, symbol: ProjectTab.overview.symbol, isSelected: isSelected(.overview)) {
+                    open(.overview)
+                }
+                DesignsSidebarSection(model: model, project: project)
+                NotesSidebarSection(model: model, project: project)
+                ForEach(ProjectTab.allCases.filter { $0 != .overview && $0 != .notes && $0 != .designs }) { tab in
                     SidebarRow(title: tab.title, symbol: tab.symbol, isSelected: isSelected(tab)) { open(tab) }
                 }
 
@@ -260,6 +265,8 @@ struct SidebarRow: View {
     /// Colors the icon, for labels.
     var tint: Color?
     let isSelected: Bool
+    /// Controls at the end of the row, given whether the pointer is over it (Notes' + and chevron).
+    var trailing: ((Bool) -> AnyView)?
     let action: () -> Void
     @ViewState private var isHovered = false
 
@@ -288,6 +295,9 @@ struct SidebarRow: View {
                 Text(detail)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+            if let trailing {
+                trailing(isHovered)
             }
         }
         .padding(.horizontal, 8)
@@ -339,6 +349,8 @@ extension ProjectTab {
         case .workItems: "square.stack.3d.up"
         case .labels: "tag"
         case .modules: "shippingbox"
+        case .notes: "note.text"
+        case .designs: "pencil.and.scribble"
         }
     }
 }

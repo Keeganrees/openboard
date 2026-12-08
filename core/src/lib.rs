@@ -1,6 +1,7 @@
 uniffi::setup_scaffolding!();
 
 pub mod agent;
+mod base64;
 pub mod cli;
 mod db;
 mod error;
@@ -12,8 +13,8 @@ mod transfer;
 
 pub use error::CoreError;
 pub use model::{
-    Cycle, Lane, Module, NewProject, Pin, PinKind, Priority, Project, TaskChange, TaskItem, TaskKind, TaskLabel,
-    TaskStatus, ThemeMode,
+    Cycle, Design, Lane, Module, NewProject, Note, NoteImage, Pin, PinKind, Priority, Project, TaskChange, TaskItem,
+    TaskKind, TaskLabel, TaskStatus, ThemeMode,
 };
 pub use search::SearchResults;
 pub use store::ProjectStore;

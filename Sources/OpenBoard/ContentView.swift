@@ -375,6 +375,24 @@ private struct TaskAndErrorPrompts: ViewModifier {
             } message: { _ in
                 Text("You can’t undo this. Turn off this question in Settings > General.")
             }
+            .confirmationDialog(
+                "Delete “\(model.notePendingDeletion?.title ?? "")”?",
+                isPresented: isPresent(model, \.notePendingDeletion),
+                presenting: model.notePendingDeletion
+            ) { note in
+                Button("Delete Note", role: .destructive) { model.deleteNote(note) }
+            } message: { _ in
+                Text("You can’t undo this.")
+            }
+            .confirmationDialog(
+                "Delete “\(model.designPendingDeletion?.name ?? "")”?",
+                isPresented: isPresent(model, \.designPendingDeletion),
+                presenting: model.designPendingDeletion
+            ) { design in
+                Button("Delete Design", role: .destructive) { model.deleteDesign(design) }
+            } message: { _ in
+                Text("You can’t undo this.")
+            }
             .alert("Something Went Wrong", isPresented: isPresent(model, \.errorMessage), presenting: model.errorMessage) { _ in
                 Button("OK") {}
             } message: { message in

@@ -14,6 +14,8 @@ enum SettingKey {
     static let showModule = "showModule"
     static let showBacklogColumn = "showBacklogColumn"
     static let workLayout = "workLayout"
+    /// How much time the Gantt layout shows at once (`GanttScale`).
+    static let ganttScale = "ganttScale"
     static let doneWindow = "doneWindow"
     static let launchPage = "launchPage"
     static let lastProjectID = "lastProjectID"
@@ -33,6 +35,18 @@ enum SettingKey {
     static let pageFrameWidth = "pageFrameWidth"
     static let pageCornerRadius = "pageCornerRadius"
     static let pageFrameInFullScreen = "pageFrameInFullScreen"
+    /// The look of new shapes on designs (JSON of `DesignStyle`).
+    static let designStyle = "designStyle"
+    static let designShowsGrid = "designShowsGrid"
+    /// Shapes saved with Add to Library (JSON).
+    static let designLibrary = "designLibrary"
+    /// Project notes' text size, 1 for actual size (View › Zoom In and Zoom Out).
+    static let noteZoom = "noteZoom"
+    /// The font of code in notes: a family name, `""` for the first ligature font installed
+    /// (`CodeFont.automatic`), or `CodeFont.systemMono`.
+    static let codeFont = "codeFont"
+    /// Whether code in notes joins `=>`, `!=`, and the like into ligatures (with a font that has them).
+    static let codeLigatures = "codeLigatures"
 
     static func registerDefaults(in defaults: UserDefaults) {
         defaults.register(defaults: [
@@ -48,10 +62,14 @@ enum SettingKey {
             showModule: true,
             showBacklogColumn: true,
             workLayout: WorkLayout.kanban.rawValue,
+            ganttScale: GanttScale.month.rawValue,
             doneWindow: DoneWindow.month.rawValue,
             launchPage: LaunchPage.lastProject.rawValue,
             newTaskPosition: NewTaskPosition.bottom.rawValue,
             confirmDeletes: true,
+            noteZoom: 1.0,
+            codeFont: "",
+            codeLigatures: true,
             automaticBackups: true,
             swipeBetweenProjects: true,
             themeTint: ThemeTint.window.rawValue,
@@ -64,6 +82,7 @@ enum SettingKey {
             pageFrameWidth: PageFrame.defaultWidth,
             pageCornerRadius: PageFrame.defaultCornerRadius,
             pageFrameInFullScreen: FullScreenFrame.keep.rawValue,
+            designShowsGrid: false,
         ])
     }
 }
@@ -182,7 +201,7 @@ enum LaunchPage: String, CaseIterable, Identifiable {
 }
 
 enum WorkLayout: String, CaseIterable, Identifiable {
-    case kanban, list
+    case kanban, list, gantt
 
     var id: Self { self }
 
@@ -190,6 +209,7 @@ enum WorkLayout: String, CaseIterable, Identifiable {
         switch self {
         case .kanban: "Kanban"
         case .list: "List"
+        case .gantt: "Gantt"
         }
     }
 
@@ -197,6 +217,7 @@ enum WorkLayout: String, CaseIterable, Identifiable {
         switch self {
         case .kanban: "rectangle.split.3x1"
         case .list: "list.bullet"
+        case .gantt: "chart.bar.doc.horizontal"
         }
     }
 }

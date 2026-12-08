@@ -6,9 +6,9 @@ use rusqlite::Connection;
 use crate::db;
 use crate::error::CoreError;
 use crate::model::{
-    Cycle, Lane, Module, NewProject, PROJECT_COLORS, Pin, PinKind, Priority, Project, TaskChange, TaskItem, TaskKind,
-    TaskLabel, TaskStatus, normalized_key, normalized_theme_colors, required_text, suggested_key, validate_cycle_dates,
-    validate_date,
+    Cycle, Design, Lane, Module, NewProject, Note, NoteImage, PROJECT_COLORS, Pin, PinKind, Priority, Project,
+    TaskChange, TaskItem, TaskKind, TaskLabel, TaskStatus, normalized_key, normalized_theme_colors, note_title,
+    required_text, suggested_key, validate_cycle_dates, validate_date, validate_note_image,
 };
 use crate::search::{self, SearchResults};
 use crate::transfer::{self, ImportMode, ImportSummary};
@@ -520,6 +520,150 @@ impl ProjectStore {
     /// Deletes the module; its tasks stay and leave the module.
     pub fn delete_module(&self, id: String) -> Result<(), CoreError> {
         let deleted = self.connection().execute("DELETE FROM module WHERE id = ?1", [&id])?;
+        if deleted == 0 {
+            return Err(CoreError::not_found(&id));
+        }
+        Ok(())
+    }
+
+    /// The project's notes, in sidebar order.
+    pub fn notes(&self, project_id: String) -> Result<Vec<Note>, CoreError> {
+        db::notes(&self.connection(), Some(&project_id))
+    }
+
+    /// Adds a note at the end of the project's notes. Its title is the body's first `# ` heading.
+    pub fn create_note(&self, project_id: String, body: String) -> Result<Note, CoreError> {
+        let connection = self.connection();
+        if !db::project_exists(&connection, &project_id)? {
+            return Err(CoreError::not_found(&project_id));
+        }
+        let now = db::now_millis();
+        let note = Note {
+            id: db::new_id(),
+            sort_order: db::next_order(&connection, "note", &project_id)?,
+            project_id,
+            title: note_title(&body),
+            body,
+            created_at: now,
+            updated_at: now,
+        };
+        db::upsert_note(&connection, &note)?;
+        Ok(note)
+    }
+
+    /// Saves a note's body; the title follows its first `# ` heading.
+    pub fn update_note(&self, id: String, body: String) -> Result<Note, CoreError> {
+        let connection = self.connection();
+        let saved = db::note(&connection, &id)?;
+        if saved.body == body {
+            return Ok(saved);
+        }
+        let updated = Note { title: note_title(&body), body, updated_at: db::now_millis(), ..saved };
+        db::upsert_note(&connection, &updated)?;
+        Ok(updated)
+    }
+
+    pub fn delete_note(&self, id: String) -> Result<(), CoreError> {
+        let deleted = self.connection().execute("DELETE FROM note WHERE id = ?1", [&id])?;
+        if deleted == 0 {
+            return Err(CoreError::not_found(&id));
+        }
+        Ok(())
+    }
+
+    /// Keeps a picture pasted into one of the project's notes and gives it back with its id; the
+    /// note points at it with `![](openboard://image/<id>)`.
+    pub fn add_note_image(&self, project_id: String, mime: String, data: Vec<u8>) -> Result<NoteImage, CoreError> {
+        validate_note_image(&mime, &data)?;
+        let connection = self.connection();
+        if !db::project_exists(&connection, &project_id)? {
+            return Err(CoreError::not_found(&project_id));
+        }
+        let image = NoteImage { id: db::new_id(), project_id, mime, data, created_at: db::now_millis() };
+        db::upsert_note_image(&connection, &image)?;
+        Ok(image)
+    }
+
+    pub fn note_image(&self, id: String) -> Result<NoteImage, CoreError> {
+        db::note_image(&self.connection(), &id)
+    }
+
+    /// Deletes pictures no note points at any more and says how many went. The app runs it at launch,
+    /// when no undo step can bring back a picture's line.
+    pub fn prune_note_images(&self) -> Result<u32, CoreError> {
+        let deleted = db::prune_note_images(&self.connection())?;
+        Ok(u32::try_from(deleted).unwrap_or(u32::MAX))
+    }
+
+    /// The project's designs, in sidebar order.
+    pub fn designs(&self, project_id: String) -> Result<Vec<Design>, CoreError> {
+        db::designs(&self.connection(), Some(&project_id))
+    }
+
+    /// Adds an empty design at the end of the project's designs.
+    pub fn create_design(&self, project_id: String, name: String) -> Result<Design, CoreError> {
+        let name = required_text(&name, "Design name")?;
+        let connection = self.connection();
+        if !db::project_exists(&connection, &project_id)? {
+            return Err(CoreError::not_found(&project_id));
+        }
+        let now = db::now_millis();
+        let design = Design {
+            id: db::new_id(),
+            sort_order: db::next_order(&connection, "design", &project_id)?,
+            project_id,
+            name,
+            scene: String::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        db::upsert_design(&connection, &design)?;
+        Ok(design)
+    }
+
+    /// Saves a design's scene. The store only writes when it changed.
+    pub fn update_design_scene(&self, id: String, scene: String) -> Result<Design, CoreError> {
+        let connection = self.connection();
+        let saved = db::design(&connection, &id)?;
+        if saved.scene == scene {
+            return Ok(saved);
+        }
+        let updated = Design { scene, updated_at: db::now_millis(), ..saved };
+        db::upsert_design(&connection, &updated)?;
+        Ok(updated)
+    }
+
+    pub fn rename_design(&self, id: String, name: String) -> Result<Design, CoreError> {
+        let name = required_text(&name, "Design name")?;
+        let connection = self.connection();
+        let saved = db::design(&connection, &id)?;
+        if saved.name == name {
+            return Ok(saved);
+        }
+        let updated = Design { name, updated_at: db::now_millis(), ..saved };
+        db::upsert_design(&connection, &updated)?;
+        Ok(updated)
+    }
+
+    /// A copy of the design, named "… Copy", at the end of its project's designs.
+    pub fn duplicate_design(&self, id: String) -> Result<Design, CoreError> {
+        let connection = self.connection();
+        let original = db::design(&connection, &id)?;
+        let now = db::now_millis();
+        let copy = Design {
+            id: db::new_id(),
+            name: format!("{} Copy", original.name),
+            sort_order: db::next_order(&connection, "design", &original.project_id)?,
+            created_at: now,
+            updated_at: now,
+            ..original
+        };
+        db::upsert_design(&connection, &copy)?;
+        Ok(copy)
+    }
+
+    pub fn delete_design(&self, id: String) -> Result<(), CoreError> {
+        let deleted = self.connection().execute("DELETE FROM design WHERE id = ?1", [&id])?;
         if deleted == 0 {
             return Err(CoreError::not_found(&id));
         }
@@ -1494,5 +1638,83 @@ mod tests {
         assert_eq!(titles(store.tasks(project.id.clone()).unwrap()), ["Old idea", "Keep"]);
         let fields: Vec<String> = store.task_history(task.id.clone()).unwrap().into_iter().map(|c| c.field).collect();
         assert_eq!(&fields[..2], ["restored", "archived"]);
+    }
+
+    #[test]
+    fn notes_take_their_title_from_the_first_heading_and_go_with_their_project() {
+        let store = store();
+        let website = store.create_project("Website".into()).unwrap();
+        let blank = store.create_note(website.id.clone(), "# ".into()).unwrap();
+        assert_eq!(blank.title, "Untitled");
+        let plan = store.create_note(website.id.clone(), "# Launch plan\n\nShip it.".into()).unwrap();
+        assert!(plan.sort_order > blank.sort_order);
+
+        let renamed = store.update_note(blank.id.clone(), "# Ideas\n\n## Later".into()).unwrap();
+        assert_eq!(renamed.title, "Ideas");
+        assert!(renamed.updated_at >= blank.updated_at);
+        let titles: Vec<_> = store.notes(website.id.clone()).unwrap().into_iter().map(|n| n.title).collect();
+        assert_eq!(titles, ["Ideas", "Launch plan"]);
+
+        store.delete_note(plan.id.clone()).unwrap();
+        assert!(store.delete_note(plan.id).is_err());
+        assert!(store.create_note("missing".into(), String::new()).is_err());
+        store.delete_project(website.id.clone()).unwrap();
+        assert!(store.notes(website.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn note_pictures_are_checked_kept_and_pruned_once_no_note_shows_them() {
+        let store = store();
+        let website = store.create_project("Website".into()).unwrap();
+        let png = vec![0x89, b'P', b'N', b'G', 1, 2, 3];
+        assert!(store.add_note_image(website.id.clone(), "image/tiff".into(), png.clone()).is_err());
+        assert!(store.add_note_image(website.id.clone(), "image/png".into(), vec![]).is_err());
+        assert!(store.add_note_image("missing".into(), "image/png".into(), png.clone()).is_err());
+        let too_big = vec![0; crate::model::NOTE_IMAGE_LIMIT + 1];
+        assert!(store.add_note_image(website.id.clone(), "image/png".into(), too_big).is_err());
+
+        let shown = store.add_note_image(website.id.clone(), "image/png".into(), png.clone()).unwrap();
+        let dropped = store.add_note_image(website.id.clone(), "image/jpeg".into(), vec![0xFF, 0xD8]).unwrap();
+        assert_eq!(store.note_image(shown.id.clone()).unwrap().data, png);
+        store.create_note(website.id.clone(), format!("# Shots\n\n![](openboard://image/{})", shown.id)).unwrap();
+
+        assert_eq!(store.prune_note_images().unwrap(), 1);
+        assert!(store.note_image(dropped.id).is_err());
+        assert!(store.note_image(shown.id.clone()).is_ok());
+        store.delete_project(website.id).unwrap();
+        assert!(store.note_image(shown.id).is_err());
+    }
+
+    #[test]
+    fn designs_keep_their_scene_and_name_and_go_with_their_project() {
+        let store = store();
+        let website = store.create_project("Website".into()).unwrap();
+        assert!(store.create_design(website.id.clone(), "  ".into()).is_err());
+        assert!(store.create_design("missing".into(), "Map".into()).is_err());
+        let system = store.create_design(website.id.clone(), " System map ".into()).unwrap();
+        assert_eq!(system.name, "System map");
+        assert!(system.scene.is_empty());
+        let schema = store.create_design(website.id.clone(), "Schema".into()).unwrap();
+        assert!(schema.sort_order > system.sort_order);
+
+        let scene = r#"{"elements":[{"id":"a","type":"rectangle"}]}"#.to_string();
+        let saved = store.update_design_scene(system.id.clone(), scene.clone()).unwrap();
+        assert_eq!(saved.scene, scene);
+        assert!(saved.updated_at >= system.updated_at);
+        let unchanged = store.update_design_scene(system.id.clone(), scene.clone()).unwrap();
+        assert_eq!(unchanged, saved);
+
+        assert!(store.rename_design(schema.id.clone(), "".into()).is_err());
+        store.rename_design(schema.id.clone(), "Database".into()).unwrap();
+        let copy = store.duplicate_design(system.id.clone()).unwrap();
+        assert_eq!((copy.name.as_str(), copy.scene.as_str()), ("System map Copy", scene.as_str()));
+        assert_ne!(copy.id, system.id);
+        let names: Vec<_> = store.designs(website.id.clone()).unwrap().into_iter().map(|d| d.name).collect();
+        assert_eq!(names, ["System map", "Database", "System map Copy"]);
+
+        store.delete_design(copy.id.clone()).unwrap();
+        assert!(store.delete_design(copy.id).is_err());
+        store.delete_project(website.id.clone()).unwrap();
+        assert!(store.designs(website.id).unwrap().is_empty());
     }
 }

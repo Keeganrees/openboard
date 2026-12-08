@@ -226,6 +226,99 @@ pub struct TaskItem {
     pub archived_at: Option<i64>,
 }
 
+/// A project note: Markdown whose first level-one heading (`# Title`) is its title.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct Note {
+    pub id: String,
+    pub project_id: String,
+    /// Read from the body's first `# ` heading, or "Untitled"; not stored, so it always matches the body.
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    pub sort_order: i64,
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+pub(crate) const UNTITLED_NOTE: &str = "Untitled";
+
+/// A picture pasted into a project's notes. A note shows it with `![](openboard://image/<id>)`; the
+/// bytes live here, so typing in the note never rewrites them. Export files carry them as base64.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct NoteImage {
+    pub id: String,
+    pub project_id: String,
+    /// One of `NOTE_IMAGE_TYPES`.
+    pub mime: String,
+    #[serde(with = "crate::base64")]
+    pub data: Vec<u8>,
+    pub created_at: i64,
+}
+
+/// The picture formats notes keep as they come; the app turns anything else into PNG first.
+pub(crate) const NOTE_IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+/// The largest picture a note takes, in bytes.
+pub(crate) const NOTE_IMAGE_LIMIT: usize = 25 * 1024 * 1024;
+
+/// Checks a picture's type and size before it's stored.
+pub(crate) fn validate_note_image(mime: &str, data: &[u8]) -> Result<(), CoreError> {
+    if !NOTE_IMAGE_TYPES.contains(&mime) {
+        return Err(CoreError::invalid(format!("Notes take PNG, JPEG, GIF, or WebP pictures, not {mime}.")));
+    }
+    if data.is_empty() {
+        return Err(CoreError::invalid("The picture is empty."));
+    }
+    if data.len() > NOTE_IMAGE_LIMIT {
+        return Err(CoreError::invalid(format!(
+            "The picture is {} MB; notes take pictures up to {} MB.",
+            data.len().div_ceil(1024 * 1024),
+            NOTE_IMAGE_LIMIT / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
+
+/// A project design: a whiteboard of shapes, arrows, and text (architecture, entity relation, and
+/// UML diagrams). The app owns the scene's JSON; the core stores it as it comes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct Design {
+    pub id: String,
+    pub project_id: String,
+    pub name: String,
+    /// The app's scene as JSON; empty for a new design.
+    #[serde(default)]
+    pub scene: String,
+    pub sort_order: i64,
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+/// The text of the first `# ` heading outside code blocks, without its markers; "Untitled" when
+/// there is none or it is empty.
+pub(crate) fn note_title(body: &str) -> String {
+    let mut in_fence = false;
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix('#') else { continue };
+        if !rest.starts_with([' ', '\t']) {
+            continue;
+        }
+        let title = rest.trim().trim_end_matches('#').trim();
+        return if title.is_empty() { UNTITLED_NOTE.to_string() } else { title.to_string() };
+    }
+    UNTITLED_NOTE.to_string()
+}
+
 /// One change to a task, for its history: which field, from what, to what, and when. Values are the
 /// text people see (lane and label names, "High", a date), so the history reads the same after the
 /// things it names are renamed or deleted.
@@ -534,6 +627,15 @@ mod tests {
         for bad in ["", "TOOLONG", "2WEB", "WE-B"] {
             assert!(normalized_key(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn note_titles_come_from_the_first_level_one_heading() {
+        assert_eq!(note_title("# Launch plan\n\nText"), "Launch plan");
+        assert_eq!(note_title("Intro\n## Not this\n# This one #\n# Not the second"), "This one");
+        assert_eq!(note_title("```md\n# In code\n```\n# Outside"), "Outside");
+        assert_eq!(note_title("#hashtag\n#   "), "Untitled");
+        assert_eq!(note_title(""), "Untitled");
     }
 
     #[test]

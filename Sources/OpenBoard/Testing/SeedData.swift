@@ -70,6 +70,39 @@ enum SeedData {
         if let launch = planning.modules["Launch"] {
             _ = try store.pinItem(kind: .module, itemId: launch.id)
         }
+        let websiteTasks = try store.tasks(projectId: website.id)
+        let redirect = websiteTasks.first { $0.title.hasPrefix("Fix the HTTPS") }
+        let launchLink = planning.modules["Launch"].map { "[Launch](openboard://module/\($0.id))" } ?? "Launch"
+        let redirectLink = redirect.map { "[WEB-\($0.number) \($0.title)](openboard://task/\($0.id))" } ?? ""
+        _ = try store.createNote(projectId: website.id, body: """
+            # Launch plan
+
+            Everything for \(launchLink) before the site goes public.
+
+            ## Blockers
+
+            - \(redirectLink) breaks every page on HTTPS.
+            - Images are still too heavy on mobile.
+
+            ## Steps
+
+            1. Freeze the copy.
+
+            Hand the final text to the designers by Friday, so nothing changes under them.
+
+            2. Point the domain at the new host.
+            3. Announce it.
+
+            ### Later
+
+            Move the blog after launch.
+            """)
+        _ = try store.createNote(projectId: website.id, body: "# Meeting notes\n\n## 2 December\n\nAgreed on the font pairing.")
+        _ = try store.createNote(projectId: website.id, body: "# Ideas\n\nA dark mode for the whole site.")
+        let architecture = try store.createDesign(projectId: website.id, name: "Architecture")
+        _ = try store.updateDesignScene(id: architecture.id, scene: SeedDesigns.architecture().encoded())
+        let schema = try store.createDesign(projectId: website.id, name: "Database schema")
+        _ = try store.updateDesignScene(id: schema.id, scene: SeedDesigns.schema().encoded())
 
         let reading = try store.createProject(name: "Reading List")
         _ = try store.updateProject(project: copy(reading) {

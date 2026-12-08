@@ -64,7 +64,8 @@ struct SidebarMenuFallback: NSViewRepresentable {
 }
 
 /// Runs a closure for an AppKit menu item; the item keeps it alive as its represented object.
-private final class MenuAction: NSObject {
+/// Also the design canvas's right-click menu.
+final class MenuAction: NSObject {
     let run: () -> Void
 
     init(_ run: @escaping () -> Void) { self.run = run }

@@ -88,6 +88,8 @@ enum Launch {
         if testStore == nil { _ = adoptPreviousData(storePath: path) }
         do {
             let store = try ProjectStore.open(path: path)
+            // Pictures taken out of every note. At launch, so no undo step can still bring one back.
+            _ = try? store.pruneNoteImages()
             if environment["APP_SEED"] == "1" {
                 guard let testStore, isTemporary(testStore) else {
                     return .failed("Sample data is only written to a store in /tmp (set APP_STORE).")
