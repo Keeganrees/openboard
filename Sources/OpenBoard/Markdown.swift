@@ -87,10 +87,14 @@ struct MarkdownEditor: NSViewRepresentable {
 
     /// As tall as its text, so a note grows instead of scrolling inside its box (a `frame` can still cap it).
     func sizeThatFits(_ proposal: ProposedViewSize, nsView scroll: NSScrollView, context: Context) -> CGSize? {
-        guard let view = scroll.documentView as? NSTextView, let layout = view.layoutManager, let container = view.textContainer,
+        guard let view = scroll.documentView as? NSTextView, var layout = view.layoutManager, var container = view.textContainer,
               let width = proposal.width, width > 0
         else { return nil }
-        container.size = NSSize(width: width - view.textContainerInset.width * 2, height: .greatestFiniteMagnitude)
+        // SwiftUI also asks about widths the editor doesn't have (its smallest, on every key press).
+        // Those are measured aside: re-wrapping the text on screen for each made typing lag.
+        if abs(width - view.frame.width) > 0.5 {
+            (layout, container) = context.coordinator.measuring(view, width: width - view.textContainerInset.width * 2)
+        }
         layout.ensureLayout(for: container)
         let height = layout.usedRect(for: container).height + view.textContainerInset.height * 2 + 6
         return CGSize(width: width, height: ceil(height))
@@ -128,7 +132,28 @@ struct MarkdownEditor: NSViewRepresentable {
         /// The paragraphs shown as raw Markdown: those under the selection while the editor is focused.
         private var activeRange: NSRange?
 
+        /// The text's length when last styled.
+        private var styledLength = 0
+        /// A second layout of the same text, for `sizeThatFits`.
+        private var measure: (layout: NSLayoutManager, container: NSTextContainer)?
+
         init(_ parent: MarkdownEditor) { self.parent = parent }
+
+        func measuring(_ view: NSTextView, width: CGFloat) -> (NSLayoutManager, NSTextContainer) {
+            let size = NSSize(width: width, height: .greatestFiniteMagnitude)
+            if let measure {
+                if measure.container.size.width != width { measure.container.size = size }
+                return measure
+            }
+            let layout = NSLayoutManager()
+            layout.delegate = self
+            let container = NSTextContainer(size: size)
+            container.lineFragmentPadding = 0
+            layout.addTextContainer(container)
+            view.textStorage?.addLayoutManager(layout)
+            measure = (layout, container)
+            return (layout, container)
+        }
 
         func textDidChange(_ notification: Notification) {
             guard let view else { return }
@@ -139,7 +164,8 @@ struct MarkdownEditor: NSViewRepresentable {
 
         func textViewDidChangeSelection(_ notification: Notification) {
             guard let view else { return }
-            if currentActiveRange(view) != activeRange { restyle() }
+            // While typing, this arrives before `textDidChange`, which styles: once is enough.
+            if view.textStorage?.length == styledLength, currentActiveRange(view) != activeRange { restyle() }
             updateCompletion()
         }
 
@@ -285,15 +311,38 @@ struct MarkdownEditor: NSViewRepresentable {
         func restyle() {
             guard let view, let storage = view.textStorage else { return }
             activeRange = currentActiveRange(view)
+            styledLength = storage.length
             let images = view.images
-            MarkdownStyler.style(storage, active: activeRange, scale: view.scale) { images?.image($0) != nil }
-            if let layout = view.layoutManager {
-                let all = NSRange(location: 0, length: storage.length)
-                layout.invalidateGlyphs(forCharacterRange: all, changeInLength: 0, actualCharacterRange: nil)
-                layout.invalidateLayout(forCharacterRange: all, actualCharacterRange: nil)
+            let changed = MarkdownStyler.update(storage, active: activeRange, scale: view.scale) { images?.image($0) != nil }
+            // The caret's line too: an edit can move lines without changing any attribute.
+            for range in changed + [activeRange].compactMap({ $0 }) {
+                // A hidden or shown character needs new glyphs, which an attribute change alone doesn't make.
+                let lines = linesToLayOut(range, in: storage)
+                for layout in storage.layoutManagers {
+                    layout.invalidateGlyphs(forCharacterRange: lines, changeInLength: 0, actualCharacterRange: nil)
+                    layout.invalidateLayout(forCharacterRange: lines, actualCharacterRange: nil)
+                }
             }
             view.typingAttributes = MarkdownStyler.baseAttributes(view.scale)
             view.needsDisplay = true
+        }
+
+        /// The lines of `range` and one before, widened over neighbors that start with hidden
+        /// characters: TextKit lays those out with the line above, so the two go together.
+        private func linesToLayOut(_ range: NSRange, in storage: NSTextStorage) -> NSRange {
+            let text = storage.string as NSString
+            func startsHidden(_ location: Int) -> Bool {
+                location < text.length && storage.attribute(.markdownHidden, at: location, effectiveRange: nil) != nil
+            }
+            var lines = text.paragraphRange(for: range)
+            while lines.location > 0 {
+                lines = NSUnionRange(text.paragraphRange(for: NSRange(location: lines.location - 1, length: 0)), lines)
+                if !startsHidden(lines.location) { break }
+            }
+            while NSMaxRange(lines) < text.length, startsHidden(NSMaxRange(lines)) {
+                lines = NSUnionRange(lines, text.paragraphRange(for: NSRange(location: NSMaxRange(lines), length: 0)))
+            }
+            return lines
         }
 
         /// A picture line's last line fragment grows to hold the picture: under the Markdown while the
@@ -879,15 +928,16 @@ extension MarkdownTextView {
         }
         let path = NSBezierPath()
         storage.enumerateAttribute(.markdownNumber, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
-            guard let guide = value as? NumberGuide, guide.end < storage.length else { return }
+            guard let guide = value as? NumberGuide, range.location + guide.length < storage.length else { return }
+            let end = range.location + guide.length
             let digit = digitRect(at: range.location)
             let lineX = digit.midX
             let top = digit.maxY + gap
             let bottom: CGFloat
             if guide.toNumber {
-                bottom = digitRect(at: guide.end).minY - gap
+                bottom = digitRect(at: end).minY - gap
             } else {
-                let glyph = layout.glyphIndexForCharacter(at: guide.end)
+                let glyph = layout.glyphIndexForCharacter(at: end)
                 bottom = layout.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil).maxY + origin.y
             }
             guard bottom - top > 2 else { return }
@@ -981,14 +1031,21 @@ extension NSAttributedString.Key {
 }
 
 /// Where the line under a list number ends: just above the next number (`toNumber`), or at the foot
-/// of the line holding the character at `end`, the last line the item owns.
-final class NumberGuide: NSObject {
-    let end: Int
+/// of the line holding the last character the item owns. `length` counts from the number to there.
+nonisolated final class NumberGuide: NSObject {
+    let length: Int
     let toNumber: Bool
-    init(end: Int, toNumber: Bool) {
-        self.end = end
+    init(length: Int, toNumber: Bool) {
+        self.length = length
         self.toNumber = toNumber
     }
+
+    override func isEqual(_ object: Any?) -> Bool {
+        guard let other = object as? NumberGuide else { return false }
+        return other.length == length && other.toNumber == toNumber
+    }
+
+    override var hash: Int { length }
 }
 
 /// The editor's type sizes. A `# ` first line is the title (a project note's name).
@@ -1053,6 +1110,32 @@ enum MarkdownStyler {
     private static let italic = regex(#"(?<![*_\w])([*_])(?=[^\s*_])(.+?)(?<=[^\s*_])\1(?![*_\w])"#)
     private static let strike = regex(#"~~(?=\S)(.+?)(?<=\S)~~"#)
     private static let link = regex(#"\[([^\]\n]+)\]\(([^)\s]+)\)"#)
+
+    /// Styles a copy of the text and moves only what differs into `storage`, so a key press lays out
+    /// the lines it changed instead of the whole note. Returns the changed ranges.
+    static func update(
+        _ storage: NSTextStorage, active: NSRange?, scale: MarkdownScale, hasImage: @escaping (String) -> Bool
+    ) -> [NSRange] {
+        let styled = NSTextStorage(string: storage.string)
+        style(styled, active: active, scale: scale, hasImage: hasImage)
+        var changes: [NSRange] = []
+        var index = 0
+        while index < storage.length {
+            // Core Foundation's calls compare the dictionaries as they are, without copying each into Swift.
+            var old = CFRange(), new = CFRange()
+            let current = CFAttributedStringGetAttributes(storage, index, &old)
+            let wanted = CFAttributedStringGetAttributes(styled, index, &new)
+            let end = min(old.location + old.length, new.location + new.length)
+            if !CFEqual(current, wanted) { changes.append(NSRange(location: index, length: end - index)) }
+            index = end
+        }
+        // Grouped edits count as one range from the first to the last, so a few go one by one.
+        let grouped = changes.count > 32
+        if grouped { storage.beginEditing() }
+        for range in changes { storage.setAttributes(styled.attributes(at: range.location, effectiveRange: nil), range: range) }
+        if grouped { storage.endEditing() }
+        return changes
+    }
 
     /// `hasImage` says whether a picture id can be shown; a picture line without one stays text.
     static func style(
@@ -1140,7 +1223,7 @@ enum MarkdownStyler {
         storage.endEditing()
     }
 
-    private static var codeBackground: NSColor { NSColor.secondaryLabelColor.withAlphaComponent(0.12) }
+    private static let codeBackground = NSColor.secondaryLabelColor.withAlphaComponent(0.12)
 
     /// A fence line with a language, away from the caret: the language, small.
     private static let fenceLabel: [NSAttributedString.Key: Any] = {
@@ -1266,9 +1349,9 @@ enum MarkdownStyler {
                 }
             }
             let guide: NumberGuide? = if let sibling, let next = lines[sibling].number {
-                NumberGuide(end: next.digits.location, toNumber: true)
+                NumberGuide(length: next.digits.location - number.digits.location, toNumber: true)
             } else if last > index {
-                NumberGuide(end: NSMaxRange(lines[last].range) - 1, toNumber: false)
+                NumberGuide(length: NSMaxRange(lines[last].range) - 1 - number.digits.location, toNumber: false)
             } else {
                 nil
             }
