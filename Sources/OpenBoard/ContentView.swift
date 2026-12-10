@@ -39,12 +39,21 @@ struct ContentView: View {
                         .zIndex(1)
                 }
                 PageCard(model: model, inset: inset, cornerRadius: cornerRadius)
-                if model.showsInspector, let task = model.selectedTask {
-                    TaskPanel(model: model, task: task)
-                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                // The panel's room is taken at once, so the page changes size in one layout pass. Animating
+                // the page's width instead lays the whole board out again on every frame of the slide.
+                if model.showsInspector, model.selectedTask != nil {
+                    Color.clear.frame(width: TaskPanel.width)
                 }
             }
-            .animation(.snappy(duration: 0.25), value: model.showsInspector)
+            .overlay(alignment: .trailing) {
+                ZStack {
+                    if model.showsInspector, let task = model.selectedTask {
+                        TaskPanel(model: model, task: task)
+                            .transition(.opacity)
+                    }
+                }
+                .animation(.snappy(duration: 0.25), value: model.showsInspector)
+            }
             if !model.isSidebarVisible && autoHides {
                 if isPeeking {
                     PeekingSidebar(model: model, width: width, cornerRadius: cornerRadius) {
@@ -169,8 +178,11 @@ private struct PageCard: View {
 
     var body: some View {
         let card = RoundedRectangle(cornerRadius: inset > 0 ? cornerRadius.clamped(to: PageFrame.cornerRadii) : 0, style: .continuous)
-        page
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // The page fills the card and is laid out once, at the card's size. As a plain child of the
+        // window's stacks it is asked how big it wants to be, at several sizes, on every layout pass, and
+        // a board answers by measuring its lanes.
+        Color.clear
+            .overlay { page }
             .background { cardFill }
             .clipShape(card)
             .overlay {
