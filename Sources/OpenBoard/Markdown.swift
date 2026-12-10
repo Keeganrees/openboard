@@ -324,7 +324,10 @@ struct MarkdownEditor: NSViewRepresentable {
                 }
             }
             view.typingAttributes = MarkdownStyler.baseAttributes(view.scale)
-            view.needsDisplay = true
+            // Not `needsDisplay`: that makes the text view lay out the whole note before it returns, once
+            // per selection change, and TextKit then regenerates the glyphs again and again (about 4 s
+            // for a 23,000-character note, long enough to freeze the app while selecting text to copy).
+            view.redraw()
         }
 
         /// The lines of `range` and one before, widened over neighbors that start with hidden
@@ -808,6 +811,15 @@ final class MarkdownTextView: NSTextView {
         setSelectedRange(NSRange(location: range.location + markerLength, length: (selected as NSString).length))
     }
 
+    /// Nothing, on purpose. On a Mac with a Touch Bar, AppKit calls this for nearly every line it lays
+    /// out (about 500 times per selection in a long note), and each call walks the selected text's
+    /// fonts: 25 s for one selection in an 18,700-character note, which froze the app around every
+    /// copy. The editor is plain text, so there are no Touch Bar formatting controls to keep current.
+    override func updateTextTouchBarItems() {}
+
+    /// Repaints the editor without making TextKit lay out the whole note first.
+    func redraw() { setNeedsDisplay(bounds, avoidAdditionalLayout: true) }
+
     /// The code blocks on screen: their panels and the code a copy button copies.
     private var codeBlocks: [(panel: NSRect, code: String)] = []
     private var copiedBlock: Int?
@@ -872,10 +884,10 @@ final class MarkdownTextView: NSTextView {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(codeBlocks[index].code, forType: .string)
             copiedBlock = index
-            needsDisplay = true
+            redraw()
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
                 self?.copiedBlock = nil
-                self?.needsDisplay = true
+                self?.redraw()
             }
             return
         }

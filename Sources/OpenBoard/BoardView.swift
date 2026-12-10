@@ -27,7 +27,11 @@ struct BoardView: View {
         ScrollView(.horizontal) {
             HStack(alignment: .top, spacing: Board.laneSpacing) {
                 ForEach(columns, id: \.id) { lane in
+                    // The width is set here, not read inside the lane: a window resize changes it on every
+                    // frame, and a lane that read it would rebuild all its cards each time.
                     LaneColumn(model: model, lane: lane, drag: drag)
+                        .equatable()
+                        .frame(width: laneWidth)
                 }
                 AddLaneColumn(model: model)
             }
@@ -62,7 +66,7 @@ struct BoardView: View {
     }
 }
 
-private struct LaneColumn: View {
+private struct LaneColumn: View, Equatable {
     let model: AppModel
     let lane: Lane
     let drag: BoardDrag
@@ -71,7 +75,12 @@ private struct LaneColumn: View {
     @AppStorage(SettingKey.density) private var density: CardDensity = .comfortable
     @ViewState private var viewportHeight: CGFloat = 0
     @Namespace private var placeholderSpace
-    @Environment(\.laneWidth) private var laneWidth
+
+    /// A lane is rebuilt when its own lane changes, or when something it reads from the model does (the
+    /// model is observed). The board's width alone doesn't: it only changes the frame set around it.
+    static func == (left: LaneColumn, right: LaneColumn) -> Bool {
+        left.lane == right.lane && left.model === right.model && left.drag === right.drag
+    }
 
     /// Where the dragged card would land, counted among the lane's other cards. `nil` when no drag is over this lane.
     private var dropSlot: Int? {
@@ -116,7 +125,6 @@ private struct LaneColumn: View {
             .scrollIndicators(.never)
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewportHeight = $0 }
         }
-        .frame(width: laneWidth)
         .frame(maxHeight: .infinity, alignment: .top)
         .background(
             RoundedRectangle(cornerRadius: Board.laneCorner, style: .continuous)
